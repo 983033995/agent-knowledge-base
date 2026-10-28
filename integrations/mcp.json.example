@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-memory": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "<AKB_ROOT>/scripts/mcp_server.py"
+      ]
+    }
+  }
+}
