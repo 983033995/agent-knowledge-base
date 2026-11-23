@@ -55,6 +55,8 @@ class LifecycleHookTests(unittest.TestCase):
                 event = {"cwd": str(self.workspace), "session_id": "fixture"}
                 if source == "cursor":
                     event = {"workspace_roots": [str(self.workspace)], "conversation_id": "fixture", "generation_id": "one"}
+                elif source == "antigravity":
+                    event = {"workspacePaths": [str(self.workspace)], "conversationId": "fixture", "lastUserInput": "项目经验"}
                 result = self.invoke(source, "start", event)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stderr, "")
@@ -62,6 +64,9 @@ class LifecycleHookTests(unittest.TestCase):
                 if source == "cursor":
                     self.assertEqual(set(payload), {"additional_context"})
                     context = payload["additional_context"]
+                elif source == "antigravity":
+                    self.assertEqual(set(payload), {"injectSteps"})
+                    context = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
                 else:
                     self.assertEqual(set(payload), {"hookSpecificOutput"})
                     self.assertEqual(payload["hookSpecificOutput"]["hookEventName"], "SessionStart")
@@ -107,7 +112,11 @@ class LifecycleHookTests(unittest.TestCase):
             for name in ("stop", "end"):
                 with self.subTest(source=source, name=name), patch.object(lifecycle_hook.lifecycle, "capture", return_value={"followup_message": "must not escape"}) as capture:
                     event = {"cwd": str(self.workspace), "transcript_path": "/fixture.jsonl", "stop_hook_active": True}
-                    self.assertIsNone(lifecycle_hook.run(source, name, event))
+                    output = lifecycle_hook.run(source, name, event)
+                    if source == "antigravity":
+                        self.assertEqual(output, {})
+                    else:
+                        self.assertIsNone(output)
                     capture.assert_called_once_with(source, event)
 
     def test_workbuddy_session_start_requires_explicit_workspace(self):
@@ -160,6 +169,52 @@ class LifecycleHookTests(unittest.TestCase):
             result = self.invoke(source, event, {})
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
+
+    def test_antigravity_global_mode_canceled_stop_and_multiroot(self):
+        directory = self.vault / "10-技术笔记"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "global-vps.md").write_text(
+            '---\ntitle: VPS 节点概览\nscope: user\n---\nRackNerd 与 Lisa 节点信息\n',
+            encoding="utf-8",
+        )
+        # Global chat (empty workspacePaths) recalls user-scope note via lastUserInput
+        start = self.invoke("antigravity", "start", {
+            "conversationId": "conv-g1", "workspacePaths": [], "lastUserInput": "RackNerd VPS",
+        })
+        self.assertEqual(start.returncode, 0, start.stderr)
+        payload = json.loads(start.stdout)
+        self.assertIn("RackNerd", payload["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Multi-root workspacePaths never guesses and skips capture/recall
+        multi = self.invoke("antigravity", "start", {
+            "conversationId": "conv-m", "workspacePaths": [str(self.workspace), "/other"], "lastUserInput": "RackNerd",
+        })
+        self.assertEqual(json.loads(multi.stdout), {})
+
+        # USER_CANCELED / ERROR stops skip capture
+        transcript = self.root / "agy-transcript.jsonl"
+        transcript.write_text(json.dumps({
+            "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+            "content": "<USER_REQUEST>\n全局跨项目经验\n</USER_REQUEST>",
+        }) + "\n", encoding="utf-8")
+        canceled = self.invoke("antigravity", "stop", {
+            "conversationId": "conv-g1", "workspacePaths": [], "transcriptPath": str(transcript),
+            "terminationReason": "USER_CANCELED",
+        })
+        self.assertEqual(json.loads(canceled.stdout), {})
+        self.assertEqual(list(self.vault.rglob("lifecycle-antigravity-*.md")), [])
+
+        # Normal Stop in global mode captures with scope=user
+        stopped = self.invoke("antigravity", "stop", {
+            "conversationId": "conv-g1", "workspacePaths": [], "transcriptPath": str(transcript),
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        self.assertEqual(json.loads(stopped.stdout), {})
+        notes = list(self.vault.rglob("lifecycle-antigravity-*.md"))
+        self.assertEqual(len(notes), 1)
+        content = notes[0].read_text(encoding="utf-8")
+        self.assertIn("scope: \"user\"", content)
+        self.assertIn("全局跨项目经验", content)
 
 
 if __name__ == "__main__":

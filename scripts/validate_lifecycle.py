@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("qoder", "cursor", "codex", "workbuddy", "deepseek")
+SOURCES = ("qoder", "cursor", "codex", "workbuddy", "deepseek", "antigravity")
 
 
 def validate() -> dict:
@@ -42,7 +42,10 @@ def validate() -> dict:
                 "AKB_DISTILLER_CONFIG": str(root / "absent.json"),
                 "AKB_DISTILLER_AUTOSTART": "0", "AKB_DISTILLER_ENABLED": "1"}
             sid = "synthetic-" + source
-            event = {"cwd": str(workspace), "session_id": sid}
+            if source == "antigravity":
+                event = {"workspacePaths": [str(workspace)], "conversationId": sid, "lastUserInput": marker}
+            else:
+                event = {"cwd": str(workspace), "session_id": sid}
             bridge = ROOT / "scripts/deepseek_lifecycle_bridge.py"
             hook = ROOT / "scripts/lifecycle_hook.py"
 
@@ -60,6 +63,8 @@ def validate() -> dict:
                 context = started["context"]
             elif source == "cursor":
                 context = started["additional_context"]
+            elif source == "antigravity":
+                context = started["injectSteps"][0]["systemMessage"]["systemMessage"]
             else:
                 context = started["hookSpecificOutput"]["additionalContext"]
             if marker not in context:
@@ -82,6 +87,16 @@ def validate() -> dict:
                             "content": "<akb-recalled-context>" + marker + "</akb-recalled-context>synthetic-answer"}},
                         {"type": "response_item", "payload": {"type": "function_call_output", "output": hidden}},
                     ]
+                elif source == "antigravity":
+                    rows = [
+                        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                         "content": f"<USER_REQUEST>\n{public}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n{hidden}\n</ADDITIONAL_METADATA>"},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "thinking": hidden,
+                         "tool_calls": [{"name": "run_command"}], "content": hidden},
+                        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "content": hidden},
+                        {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                         "content": "<akb-recalled-context>" + marker + "</akb-recalled-context>synthetic-answer"},
+                    ]
                 else:
                     rows = [
                         {"type": "user", "uuid": "one", "cwd": str(workspace),
@@ -93,8 +108,12 @@ def validate() -> dict:
                     ]
                 transcript = root / "transcript.jsonl"
                 transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-                stop = {**event, "transcript_path": str(transcript)}
-            for action in (("capture",) * 3 if source == "deepseek" else ("stop", "end", "stop")):
+                if source == "antigravity":
+                    stop = {**event, "transcriptPath": str(transcript), "terminationReason": "NO_TOOL_CALL"}
+                else:
+                    stop = {**event, "transcript_path": str(transcript)}
+            actions = ("capture",) * 3 if source == "deepseek" else ("stop", "stop", "stop") if source == "antigravity" else ("stop", "end", "stop")
+            for action in actions:
                 run(action, stop)
             intakes = list((vault / "00-Inbox/_agent-sessions").glob("*.md"))
             if len(intakes) != 1:

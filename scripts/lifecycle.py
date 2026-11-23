@@ -10,20 +10,35 @@ import memory_sources
 import distiller
 
 
-SOURCES = {"codex", "qoder", "cursor", "workbuddy", "deepseek"}
+SOURCES = {"codex", "qoder", "cursor", "workbuddy", "deepseek", "antigravity"}
 
 
-def recall(cwd: str, query: str = "") -> str:
-    if not cwd or not Path(cwd).is_absolute():
+def recall(cwd: str, query: str = "", *, allow_global: bool = False) -> str:
+    clean_cwd = str(cwd or "").strip()
+    clean_query = str(query or "").strip()
+    dirs = [akb.knowledge_directory(), akb.patterns_directory()]
+    if clean_cwd:
+        if not Path(clean_cwd).is_absolute():
+            return ""
+        project_path = str(Path(clean_cwd).expanduser().resolve())
+        rows = akb.search_notes(
+            query=clean_query, project=project_path, limit=3, directories=dirs,
+        )
+        if not rows and clean_query:
+            rows = akb.search_notes(
+                query="", project=project_path, limit=3, directories=dirs,
+            )
+        if not rows:
+            return ""
+        context = akb.build_context_from_results(rows, project=project_path, max_chars=2800)
+        return "<akb-recalled-context>\n" + context + "\n</akb-recalled-context>"
+
+    if not allow_global or not clean_query:
         return ""
-    project_path = str(Path(cwd).expanduser().resolve())
-    rows = akb.search_notes(
-        query=query, project=project_path, limit=3,
-        directories=[akb.knowledge_directory(), akb.patterns_directory()],
-    )
-    context = akb.build_context_from_results(rows, project=project_path, max_chars=2800)
+    rows = akb.search_notes(query=clean_query, project="", limit=3, directories=dirs)
     if not rows:
         return ""
+    context = akb.build_context_from_results(rows, project="", max_chars=2800)
     return "<akb-recalled-context>\n" + context + "\n</akb-recalled-context>"
 
 
@@ -39,23 +54,26 @@ def capture(source: str, event: dict[str, Any]) -> dict[str, Any]:
     path = original_path.resolve()
     if not path.is_file():
         return {"captured": False, "reason": "transcript_unavailable"}
-    cwd = str(event.get("cwd") or "")
-    if not cwd or not Path(cwd).is_absolute():
+    cwd = str(event.get("cwd") or "").strip()
+    if source == "antigravity" and not cwd:
+        workspace = ""
+    elif not cwd or not Path(cwd).is_absolute():
         return {"captured": False, "reason": "missing_workspace"}
-    workspace = str(Path(cwd).expanduser().resolve())
+    else:
+        workspace = str(Path(cwd).expanduser().resolve())
     stat_before = path.stat()
     descriptor = {
         "source": source, "kind": "session", "path": str(path),
-        "format": memory_sources._format(path), "project_path": workspace,
+        "format": memory_sources._format(path), "project_path": workspace or None,
     }
     rows = memory_sources.read_source(descriptor)
-    if any(row.get("project_path") and str(Path(row["project_path"]).resolve()) != workspace for row in rows):
+    if workspace and any(row.get("project_path") and str(Path(row["project_path"]).resolve()) != workspace for row in rows):
         return {"captured": False, "reason": "workspace_mismatch"}
     stat_after = path.stat()
     if (stat_before.st_mtime_ns, stat_before.st_size) != (stat_after.st_mtime_ns, stat_after.st_size):
         return {"captured": False, "reason": "transcript_changed"}
     session_id = str(event.get("session_id") or event.get("conversation_id") or hashlib.sha256(str(path).encode()).hexdigest())
-    identity = hashlib.sha256(json.dumps([source, session_id, workspace], ensure_ascii=False).encode()).hexdigest()
+    identity = hashlib.sha256(json.dumps([source, session_id, workspace or "global"], ensure_ascii=False).encode()).hexdigest()
     store = distiller.queue_store(distiller.load_settings())
     namespace = 'lifecycle:' + str(akb.vault_path().resolve())
     with akb.note_lock(store.db_path.parent / ('cursor-' + identity)):
@@ -108,11 +126,11 @@ def capture(source: str, event: dict[str, Any]) -> dict[str, Any]:
             note = akb.create_session_intake(
                 source=source, title=f'{source} 自动会话采集',
                 content='\n\n'.join(text for _, _, text in batch),
-                project=Path(workspace).name, session_id=session_id,
+                project=Path(workspace).name if workspace else '', session_id=session_id,
                 filename=f'lifecycle-{source}-{identity[:20]}-{batch_hash[:20]}.md',
                 extra_metadata={
                     'capture_kind': 'lifecycle', 'project_path': workspace, 'project_key': workspace,
-                    'scope': 'project', 'transcript_mtime_ns': stat_before.st_mtime_ns,
+                    'scope': 'project' if workspace else 'user', 'transcript_mtime_ns': stat_before.st_mtime_ns,
                     'transcript_path': str(path),
                 },
             )

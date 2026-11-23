@@ -67,7 +67,7 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual(record, self.read(path, source=client)[0])
 
     def test_memory_frontmatter_index_and_redaction(self):
-        for client in sources.SOURCES[:-1]:
+        for client in ('qoder', 'codex', 'workbuddy', 'deepseek'):
             path = self.write(f'{client}.md', '---\nname: Preference\nmetadata:\n  type: feedback\n---\nKeep password=hunter2 private')
             record = self.read(path, source=client, kind='memory', fmt='markdown')[0]
             self.assertEqual(record['memory_type'], 'feedback')
@@ -408,6 +408,52 @@ class SourceTests(unittest.TestCase):
         records = self.read(path, source='cursor', fmt='markdown')
         self.assertEqual([r['record_id'] for r in records], ['turn:1', 'turn:2'])
         self.assertEqual([r['metadata']['role'] for r in records], ['user', 'assistant'])
+
+    def test_antigravity_discovery_and_transcript_filtering(self):
+        db_path = self.home / '.gemini/antigravity/conversation_summaries.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                'CREATE TABLE conversation_summaries ('
+                'conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, '
+                'parent_conversation_id TEXT, nesting_depth INTEGER)'
+            )
+            ws_uri = self.workspace.as_uri()
+            conn.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)', ('conv-main', json.dumps([ws_uri]), '', 0))
+            conn.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)', ('conv-sub', json.dumps([ws_uri]), 'conv-main', 1))
+            conn.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)', ('conv-global', '', '', 0))
+            conn.commit()
+        finally:
+            conn.close()
+
+        main_rows = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+             'content': '<USER_REQUEST>\n实际用户提问 password=hunter2\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLOCAL_META\n</ADDITIONAL_METADATA>'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'thinking': 'SECRET_THINK',
+             'tool_calls': [{'name': 'run_command'}], 'content': 'INTERMEDIATE_CALL'},
+            {'step_index': 2, 'type': 'GENERIC', 'source': 'MODEL', 'content': 'TOOL_OUTPUT_SECRET'},
+            {'step_index': 3, 'type': 'SYSTEM_MESSAGE', 'source': 'SYSTEM', 'content': 'SYSTEM_HIDDEN'},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'thinking': 'SECRET_THINK_2',
+             'content': '公开最终回答'},
+        ]
+        self.rows('.gemini/antigravity/brain/conv-main/.system_generated/logs/transcript.jsonl', *main_rows)
+        self.rows('.gemini/antigravity/brain/conv-sub/.system_generated/logs/transcript.jsonl', *main_rows)
+        self.rows('.gemini/antigravity/brain/conv-global/.system_generated/logs/transcript.jsonl', main_rows[0])
+
+        items = sources.discover_sources(self.home, 'antigravity', 'session')
+        by_id = {Path(i['path']).parents[2].name: i for i in items}
+        self.assertEqual(set(by_id), {'conv-main', 'conv-global'})
+        self.assertEqual(by_id['conv-main']['project_path'], str(self.workspace))
+        self.assertIsNone(by_id['conv-global']['project_path'])
+
+        records = sources.read_source(by_id['conv-main'])
+        self.assertEqual([r['record_id'] for r in records], ['step:0', 'step:4'])
+        joined = '\n'.join(r['content'] for r in records)
+        self.assertIn('实际用户提问', joined)
+        self.assertIn('公开最终回答', joined)
+        for hidden in ('hunter2', 'LOCAL_META', 'SECRET_THINK', 'INTERMEDIATE_CALL', 'TOOL_OUTPUT_SECRET', 'SYSTEM_HIDDEN'):
+            self.assertNotIn(hidden, joined)
 
 
 if __name__ == '__main__':

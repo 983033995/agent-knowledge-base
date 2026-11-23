@@ -204,6 +204,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(result["reason"], "transcript_changed")
         self.assertFalse((self.root / "vault").exists())
 
+    def test_antigravity_global_recall_and_capture_without_workspace(self):
+        akb.write_note(akb.knowledge_directory(), "global.md", {"title": "全局VPS", "scope": "user"}, "RackNerd 节点地址")
+        self.assertIn("RackNerd", lifecycle.recall("", query="RackNerd", allow_global=True))
+        path = self.root / "ag.jsonl"
+        path.write_text(json.dumps({
+            "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+            "content": "<USER_REQUEST>\n记住全局配置\n</USER_REQUEST>",
+        }) + "\n", encoding="utf-8")
+        with patch.object(akb, "enqueue_distillation", return_value={"queued": True}):
+            result = lifecycle.capture("antigravity", {"session_id": "ag-global", "transcript_path": str(path)})
+        self.assertTrue(result["queued"])
+        metadata, _ = akb.read_note(Path(result["path"]))
+        self.assertEqual(metadata["scope"], "user")
+        self.assertEqual(metadata["project_path"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

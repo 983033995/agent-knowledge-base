@@ -10,7 +10,7 @@ from typing import Any
 import lifecycle
 
 
-SOURCES = ("qoder", "cursor", "codex", "workbuddy")
+SOURCES = ("qoder", "cursor", "codex", "workbuddy", "antigravity")
 EVENTS = ("start", "stop", "end")
 
 
@@ -33,6 +33,33 @@ def _absolute_path(value: Any) -> bool:
 
 def normalize_event(source: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     event = dict(payload)
+    if source == "antigravity":
+        if "conversationId" in event and "session_id" not in event:
+            event["session_id"] = event["conversationId"]
+        if "transcriptPath" in event and "transcript_path" not in event:
+            event["transcript_path"] = event["transcriptPath"]
+        if "lastUserInput" in event and "last_user_input" not in event:
+            event["last_user_input"] = event["lastUserInput"]
+        if "terminationReason" in event and "termination_reason" not in event:
+            event["termination_reason"] = event["terminationReason"]
+        if "workspacePaths" in event:
+            roots = event["workspacePaths"]
+            if not isinstance(roots, list) or len(roots) > 1:
+                return None
+            if len(roots) == 1:
+                if not _absolute_path(roots[0]):
+                    return None
+                event["cwd"] = roots[0]
+            else:
+                event["cwd"] = ""
+        elif "cwd" in event:
+            raw_cwd = event.get("cwd")
+            if raw_cwd not in (None, "") and not _absolute_path(raw_cwd):
+                return None
+            event["cwd"] = str(raw_cwd or "")
+        else:
+            event["cwd"] = ""
+        return event
     if source == "cursor" and "workspace_roots" in event:
         roots = event["workspace_roots"]
         if not isinstance(roots, list) or len(roots) != 1 or not _absolute_path(roots[0]):
@@ -46,14 +73,26 @@ def normalize_event(source: str, payload: dict[str, Any]) -> dict[str, Any] | No
 def run(source: str, event_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     event = normalize_event(source, payload)
     if event is None:
-        return None
+        return {} if source == "antigravity" else None
     if event_name == "start":
+        if source == "antigravity":
+            query = str(event.get("last_user_input") or "").strip()[:300]
+            context = lifecycle.recall(event.get("cwd", ""), query=query, allow_global=True)
+            if not context:
+                return {}
+            return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
         context = lifecycle.recall(event["cwd"])
         if not context:
             return None
         if source == "cursor":
             return {"additional_context": context}
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    if source == "antigravity":
+        if str(event.get("termination_reason") or "").upper() in {"USER_CANCELED", "ERROR"}:
+            return {}
+        if _absolute_path(event.get("transcript_path")):
+            lifecycle.capture(source, event)
+        return {}
     if not _absolute_path(event.get("transcript_path")):
         return None
     # stop_hook_active is not a capture guard: no follow-up is ever requested.

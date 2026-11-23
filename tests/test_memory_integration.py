@@ -88,7 +88,7 @@ class UnifiedIntegrationTests(unittest.TestCase):
                 text=True, capture_output=True, env=env, timeout=10, check=True,
             )
             responses = [json.loads(line) for line in completed.stdout.splitlines()]
-            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.7.0")
+            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.8.0")
             names = {tool["name"] for tool in responses[1]["result"]["tools"]}
             self.assertEqual(len(names), 12)
             self.assertIn("memory_sync", names)

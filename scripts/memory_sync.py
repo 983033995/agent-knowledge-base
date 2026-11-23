@@ -264,7 +264,7 @@ def _sync(
 ) -> dict[str, Any]:
     from memory_sources import SourceReadError, discover_sources, read_source
 
-    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor"}:
+    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"}:
         raise ValueError("不支持的 Agent 来源")
     if kind not in {"all", "memory", "session"}:
         raise ValueError("来源类型必须为 memory、session 或 all")
@@ -465,7 +465,14 @@ def _file_signature(path: Path) -> list[int]:
 
 def _source_root_available(source: str, home: Path | None) -> bool:
     root = home or Path.home()
-    directory = {"qoder": ".qoder", "codex": ".codex", "workbuddy": ".workbuddy", "deepseek": ".dsh", "cursor": ".cursor"}[source]
+    directory = {
+        "qoder": ".qoder",
+        "codex": ".codex",
+        "workbuddy": ".workbuddy",
+        "deepseek": ".dsh",
+        "cursor": ".cursor",
+        "antigravity": ".gemini/antigravity",
+    }[source]
     return (root / directory).is_dir()
 
 
@@ -473,7 +480,7 @@ def sync_sources(
     *, source: str = "all", kind: str = "memory", home: Path | None = None,
     apply: bool = False, limit: int = 0,
 ) -> dict[str, Any]:
-    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor"} or kind not in {"all", "memory", "session"} or limit < 0:
+    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"} or kind not in {"all", "memory", "session"} or limit < 0:
         raise ValueError("同步来源、类型或数量无效")
     if apply:
         with _sync_lock():

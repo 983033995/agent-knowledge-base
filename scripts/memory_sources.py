@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 
 from akb import parse_frontmatter, redact_text
 
-SOURCES = ('qoder', 'codex', 'workbuddy', 'deepseek', 'cursor')
+SOURCES = ('qoder', 'codex', 'workbuddy', 'deepseek', 'cursor', 'antigravity')
 _CHUNK = 24000
 _MAX_LINE = 64 * 1024 * 1024
 # The public API returns a list, not an iterator. Reject an oversized result
@@ -146,9 +146,46 @@ def _composers(path):
             yield key.split(':', 1)[1], data
 
 
+def _antigravity_workspaces(home):
+    database = home / '.gemini/antigravity/conversation_summaries.db'
+    if not _safe(database, home):
+        return {}
+    mapping = {}
+    try:
+        with _database(database) as connection:
+            columns = {row[1] for row in connection.execute('PRAGMA table_info(conversation_summaries)')}
+            if not {'conversation_id', 'workspace_uris'} <= columns:
+                return {}
+            select_cols = ['conversation_id', 'workspace_uris']
+            has_parent = 'parent_conversation_id' in columns
+            has_depth = 'nesting_depth' in columns
+            select_cols.append('parent_conversation_id' if has_parent else "''")
+            select_cols.append('nesting_depth' if has_depth else '0')
+            for cid, raw_uris, parent_id, depth in connection.execute(
+                f"SELECT {', '.join(select_cols)} FROM conversation_summaries"
+            ):
+                if not cid:
+                    continue
+                if (isinstance(parent_id, str) and parent_id.strip()) or (isinstance(depth, int) and depth > 0):
+                    mapping[str(cid)] = ('__subagent__', None)
+                    continue
+                project_path = None
+                if isinstance(raw_uris, str) and raw_uris.strip():
+                    try:
+                        uris = json.loads(raw_uris)
+                    except ValueError:
+                        uris = None
+                    if isinstance(uris, list) and len(uris) == 1:
+                        project_path = _absolute(uris[0])
+                mapping[str(cid)] = ('ok', project_path)
+    except (sqlite3.Error, OSError):
+        return {}
+    return mapping
+
+
 def discover_sources(home: Path | None = None, source: str = 'all',
                      kind: str = 'all', *, metadata_only: bool = False) -> list[dict]:
-    """Enumerate only the five documented client roots, never arbitrary home files.
+    """Enumerate only the six documented client roots, never arbitrary home files.
 
     Cursor native memory storage is not established; rules are never memories.
     Unknown DeepSeek memory databases remain visible as unsupported SQLite input.
@@ -169,10 +206,11 @@ def discover_sources(home: Path | None = None, source: str = 'all',
             continue
         root = home / { 'qoder': '.qoder', 'codex': '.codex',
                        'workbuddy': '.workbuddy', 'deepseek': '.dsh',
-                       'cursor': '.cursor'}[client]
+                       'cursor': '.cursor', 'antigravity': '.gemini/antigravity'}[client]
         if kind in ('all', 'memory'):
             roots = {'qoder': ['memory'], 'codex': ['memories', 'memories_v2'],
-                     'workbuddy': ['memory'], 'deepseek': ['memory'], 'cursor': []}[client]
+                     'workbuddy': ['memory'], 'deepseek': ['memory'],
+                     'cursor': [], 'antigravity': []}[client]
             for relative in roots:
                 for path in _files(root / relative, home):
                     if path.suffix.lower() == '.md' or (client == 'deepseek' and path.suffix == '.db'):
@@ -185,6 +223,26 @@ def discover_sources(home: Path | None = None, source: str = 'all',
                         if path.suffix.lower() == '.md':
                             add(client, 'memory', path)
         if kind not in ('all', 'session'):
+            continue
+        if client == 'antigravity':
+            brain = root / 'brain'
+            if brain.is_dir() and not brain.is_symlink():
+                workspaces = {} if metadata_only else _antigravity_workspaces(home)
+                for conv_dir in sorted(brain.iterdir()):
+                    if not conv_dir.is_dir() or conv_dir.is_symlink() or _excluded(conv_dir.name):
+                        continue
+                    cid = conv_dir.name
+                    status, ws_path = workspaces.get(cid, ('ok', None))
+                    if status == '__subagent__':
+                        continue
+                    logs_dir = conv_dir / '.system_generated' / 'logs'
+                    target = logs_dir / 'transcript.jsonl'
+                    if not target.exists():
+                        target = logs_dir / 'transcript_full.jsonl'
+                    if _safe(target, home):
+                        add('antigravity', 'session', target)
+                        if ws_path:
+                            found[-1]['project_path'] = ws_path
             continue
         roots = {'qoder': ['projects'], 'codex': ['sessions', 'archived_sessions'],
                  'workbuddy': ['projects'], 'deepseek': ['sessions'],
@@ -370,7 +428,8 @@ def _plain(value):
 def _clean(text, role=None):
     # Remove injected blocks, not a genuine user request following the block.
     tags = {'system-reminder', 'environment_context', 'user_instructions', 'user_info',
-            'attached_files', 'tool_result', 'think', 'thinking', 'akb-recalled-context'}
+            'attached_files', 'tool_result', 'think', 'thinking', 'akb-recalled-context',
+            'additional_metadata', 'user_settings_change', 'system_message'}
     token = re.compile(r'<(/?)([a-z][a-z0-9_-]*)\b[^>]*>', re.I)
     stack, output, offset = [], [], 0
     for match in token.finditer(text):
@@ -588,9 +647,26 @@ def _memory(item):
     return [record]
 
 
+def _antigravity_user_text(raw) -> str:
+    if not isinstance(raw, str):
+        return _plain(raw)
+    match = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', raw, re.DOTALL)
+    if match:
+        return match.group(1)
+    cleaned = re.sub(
+        r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>',
+        '',
+        raw,
+        flags=re.DOTALL | re.I,
+    )
+    return cleaned
+
+
 def _jsonl(item):
     path = Path(item['path'])
     records, project_path, session_id = [], item.get('project_path'), None
+    if item['source'] == 'antigravity' and path.parent.name == 'logs' and path.parent.parent.name == '.system_generated':
+        session_id = path.parent.parent.parent.name
     retained = 0
     with _text_stream(path, item['format'] == 'jsonl.zstd') as handle:
         for number, line in _lines(handle):
@@ -603,9 +679,30 @@ def _jsonl(item):
             if not isinstance(row, dict):
                 raise SourceReadError(f'JSON object required at line {number}')
             project_path = _workspace(row) or project_path
-            session_id = row.get('sessionId') or session_id
+            session_id = row.get('sessionId') or row.get('conversation_id') or session_id
             client, event = item['source'], row.get('type')
             message = None
+            if client == 'antigravity':
+                if event == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT':
+                    user_text = _antigravity_user_text(row.get('content'))
+                    message = {'role': 'user', 'content': user_text}
+                elif event == 'PLANNER_RESPONSE' and row.get('source') == 'MODEL' and not row.get('tool_calls'):
+                    content = row.get('content')
+                    if isinstance(content, str) and content.strip():
+                        message = {'role': 'assistant', 'content': content}
+                if message is None:
+                    if not event and not row.get('role'):
+                        raise SourceReadError(f'Unrecognized session schema at line {number}')
+                    continue
+                identifier = f"step:{row['step_index']}" if row.get('step_index') is not None else (
+                    row.get('id') or f'line:{number}'
+                )
+                chunks = _messages(item, identifier, message['role'], message['content'], project_path)
+                retained += sum(len(chunk['content'].encode('utf-8')) for chunk in chunks)
+                if retained > _MAX_RESULT:
+                    raise SourceReadError('Session exceeds safe 64 MiB normalized result limit')
+                records.extend(chunks)
+                continue
             if client == 'codex':
                 payload = row.get('payload')
                 if not isinstance(payload, dict):
