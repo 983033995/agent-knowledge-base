@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
+import fcntl
 import json
-import math
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 SEARCH_EXCERPT_CHARS = 1200
-INDEX_SCHEMA_VERSION = 1
+INDEX_SCHEMA_VERSION = 2
 _DISABLE_CJK_FRAGMENTS = False
 
 _CJK_SPAN_RE = re.compile(r"[\u3400-\u9fff]+")
@@ -521,9 +522,48 @@ def _fts5_supported(connection: sqlite3.Connection) -> bool:
         return False
 
 
+class IndexUnavailable(OSError):
+    """The disposable index cannot serve this request; read Markdown instead."""
+
+
+def _guard_index_path(db_path: Path) -> None:
+    for path in (db_path, *db_path.parents):
+        # macOS exposes these system directories through fixed aliases.
+        if os.uname().sysname == "Darwin" and path in {Path("/tmp"), Path("/var")}:
+            if path.is_symlink() and os.readlink(path) == "private/" + path.name:
+                continue
+        if path.is_symlink():
+            raise IndexUnavailable(f"检索索引路径不可为软链接：{path}")
+    for suffix in ("-wal", "-shm", "-journal", ".lock"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        if sidecar.is_symlink():
+            raise IndexUnavailable(f"检索索引旁车不可为软链接：{sidecar}")
+
+
+def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
+    # sqlite_errorcode is only available on Python 3.11+.
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xff in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+    message = str(exc).lower()
+    return any(marker in message for marker in ("malformed", "corrupt", "file is not a database"))
+
+
+@contextmanager
+def _index_writer(db_path: Path) -> Iterator[None]:
+    _guard_index_path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = db_path.with_name(db_path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _open_index_db(db_path: Path, *, writable: bool) -> sqlite3.Connection | None:
-    if db_path.is_symlink():
-        raise ValueError("检索索引数据库不可为软链接")
+    _guard_index_path(db_path)
     if not writable and not db_path.exists():
         return None
     if writable:
@@ -535,9 +575,8 @@ def _open_index_db(db_path: Path, *, writable: bool) -> sqlite3.Connection | Non
         else:
             os.close(fd)
     mode = "rw" if writable else "ro"
-    conn = sqlite3.connect(db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=5)
+    conn = sqlite3.connect(db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=0)
     try:
-        conn.execute("PRAGMA busy_timeout=5000")
         if writable:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -547,24 +586,32 @@ def _open_index_db(db_path: Path, *, writable: bool) -> sqlite3.Connection | Non
         raise
 
 
+def _index_state(
+    conn: sqlite3.Connection, vault: Path,
+) -> tuple[bool, dict[str, tuple[int, int, int]]] | None:
+    if conn.execute("PRAGMA user_version").fetchone()[0] != INDEX_SCHEMA_VERSION:
+        return None
+    meta = dict(conn.execute("SELECT key, value FROM meta"))
+    if meta.get("vault") != str(vault):
+        return None
+    existing = {relative: (note_id, mtime, size) for note_id, relative, mtime, size in
+                conn.execute("SELECT id, relative, mtime_ns, size FROM notes")}
+    return meta.get("fts5_enabled") == "1", existing
+
+
 def _ensure_schema(conn: sqlite3.Connection, vault: Path) -> bool:
-    """Create or reset the search index schema if version/vault changed. Return fts5_enabled."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    """Reset the disposable index when its schema or owning Vault changes."""
     fts5 = _fts5_supported(conn)
-    if version == INDEX_SCHEMA_VERSION:
-        row = conn.execute("SELECT value FROM meta WHERE key='vault'").fetchone()
-        if row and row[0] == str(vault):
-            fts_row = conn.execute("SELECT value FROM meta WHERE key='fts5_enabled'").fetchone()
-            return bool(fts_row and fts_row[0] == "1" and fts5)
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        for tbl in ("notes_fts", "notes", "meta"):
+        for tbl in ("notes_fts", "note_aliases", "notes", "meta"):
             conn.execute(f"DROP TABLE IF EXISTS {tbl}")
         conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute(
             """CREATE TABLE notes (
-                relative TEXT PRIMARY KEY,
+                id INTEGER PRIMARY KEY,
+                relative TEXT NOT NULL UNIQUE,
                 mtime_ns INTEGER NOT NULL,
                 size INTEGER NOT NULL,
                 modified REAL NOT NULL,
@@ -572,6 +619,8 @@ def _ensure_schema(conn: sqlite3.Connection, vault: Path) -> bool:
                 project TEXT NOT NULL,
                 project_path TEXT NOT NULL,
                 scope TEXT NOT NULL,
+                overview INTEGER NOT NULL,
+                display_project TEXT NOT NULL,
                 note_type TEXT NOT NULL,
                 memory_type TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -584,7 +633,14 @@ def _ensure_schema(conn: sqlite3.Connection, vault: Path) -> bool:
                 haystack TEXT NOT NULL
             )"""
         )
-        conn.execute("CREATE INDEX idx_notes_title ON notes(title)")
+        conn.execute(
+            """CREATE TABLE note_aliases (
+                alias TEXT NOT NULL, note_id INTEGER NOT NULL,
+                PRIMARY KEY (alias, note_id)
+            ) WITHOUT ROWID"""
+        )
+        conn.execute("CREATE INDEX idx_note_aliases_note_id ON note_aliases(note_id)")
+        conn.execute("CREATE INDEX idx_notes_modified ON notes(modified DESC)")
         conn.execute("CREATE INDEX idx_notes_project_path ON notes(project_path)")
         conn.execute("CREATE INDEX idx_notes_status ON notes(status)")
         if fts5:
@@ -611,40 +667,54 @@ def _write_legacy_json_tombstone(
 ) -> None:
     if base_index_path == db_path or base_index_path.suffix.lower() != ".json":
         return
-    needs_write = True
-    if base_index_path.exists():
-        try:
-            current = json.loads(base_index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError):
-            current = None
-        if (
-            isinstance(current, dict)
-            and current.get("version") == 3
-            and current.get("backend") == "sqlite"
-            and current.get("vault") == str(vault)
-            and current.get("secret_policy") == "REDACTED"
-        ):
-            needs_write = False
-    if needs_write:
-        tombstone = {
-            "version": 3,
-            "backend": "sqlite",
-            "sqlite_index": db_path.name,
-            "vault": str(vault),
-            "secret_policy": "REDACTED",
-            "migrated_at": now_iso,
-        }
-        try:
-            atomic_write(base_index_path, json.dumps(tombstone, ensure_ascii=False, indent=2) + "\n")
-        except OSError:
-            pass
+    if base_index_path.is_symlink():
+        raise IndexUnavailable("旧检索索引不可为软链接")
+    tombstone = {
+        "version": 3,
+        "backend": "sqlite",
+        "sqlite_index": db_path.name,
+        "vault": str(vault),
+        "secret_policy": "REDACTED",
+        "migrated_at": now_iso,
+    }
+    atomic_write(base_index_path, json.dumps(tombstone, ensure_ascii=False, indent=2) + "\n")
+
+
+def _directory_prefix(directory: str) -> str:
+    return str(directory).strip("/")
+
+
+def _sync_delta(
+    existing: dict[str, tuple[int, int, int]],
+    entries: dict[str, tuple[Path, os.stat_result]],
+    scoped: list[str] | None,
+) -> tuple[list[int], list[str]]:
+    prefixes = tuple(_directory_prefix(d) for d in scoped or ())
+    stale = [
+        note_id for rel, (note_id, _, _) in existing.items()
+        if rel not in entries and (
+            scoped is None or any(rel == p or rel.startswith(p + "/") or p == "." for p in prefixes)
+        )
+    ]
+    changed = [
+        rel for rel, (_, info) in entries.items()
+        if rel not in existing or existing[rel][1:] != (info.st_mtime_ns, info.st_size)
+    ]
+    return stale, changed
+
+
+def _reference_keys(relative: str, title: str) -> set[str]:
+    norm = relative.replace("\\", "/").casefold()
+    name = norm.rsplit("/", 1)[-1]
+    return {norm, norm.removesuffix(".md"), name, name.removesuffix(".md"), title.casefold()}
 
 
 def sync_index(
     *,
     vault: Path,
     base_index_path: Path,
-    paths: list[Path],
+    paths: Iterable[Path],
+    path_stats: dict[Path, os.stat_result] | None = None,
     read_note_fn: Callable[[Path], tuple[dict[str, Any], str]],
     redact_value_fn: Callable[[Any], Any],
     redact_text_fn: Callable[[str], str],
@@ -657,133 +727,206 @@ def sync_index(
     scoped_directories: list[str] | None = None,
 ) -> tuple[Path, bool]:
     """Incrementally sync changed Markdown files into the SQLite FTS5 index."""
-    db_path = search_index_db_path(base_index_path)
-    _write_legacy_json_tombstone(base_index_path, db_path, vault, atomic_write=atomic_write_fn, now_iso=now_iso)
-
-    conn = _open_index_db(db_path, writable=True)
-    assert conn is not None
-    try:
+    db_path = search_index_db_path(base_index_path).absolute()
+    entries: dict[str, tuple[Path, os.stat_result]] = {}
+    for path in paths:
         try:
-            fts5 = _ensure_schema(conn, vault)
-            existing = {
-                row[0]: (row[1], row[2])
-                for row in conn.execute("SELECT relative, mtime_ns, size FROM notes")
-            }
-        except sqlite3.DatabaseError:
-            conn.close()
+            relative = path.relative_to(vault).as_posix()
+            entries[relative] = (path, path_stats[path] if path_stats is not None else path.stat())
+        except (OSError, ValueError):
+            continue
+
+    # An unchanged Vault only opens SQLite in read mode and never reads the legacy JSON.
+    try:
+        with _read_index(db_path) as conn:
+            state = _index_state(conn, vault) if conn is not None else None
+            migrated = conn is not None and _legacy_migrated(conn, base_index_path, db_path, state)
+        if state is not None and migrated and not any(_sync_delta(state[1], entries, scoped_directories)):
+            return db_path, state[0]
+    except IndexUnavailable as exc:
+        if not isinstance(exc.__cause__, sqlite3.DatabaseError) or not _is_corrupt(exc.__cause__):
+            raise
+
+    with _index_writer(db_path):
+        conn = None
+        try:
             try:
-                db_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            conn = _open_index_db(db_path, writable=True)
-            assert conn is not None
-            fts5 = _ensure_schema(conn, vault)
-            existing = {}
+                conn = _open_index_db(db_path, writable=True)
+                assert conn is not None
+                state = _index_state(conn, vault)
+                if state is None:
+                    state = (_ensure_schema(conn, vault), {})
+            except sqlite3.DatabaseError as exc:
+                if not _is_corrupt(exc):
+                    raise
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                _guard_index_path(db_path)
+                for suffix in ("-wal", "-shm", "-journal", ""):
+                    db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+                conn = _open_index_db(db_path, writable=True)
+                assert conn is not None
+                state = (_ensure_schema(conn, vault), {})
+            fts5, existing = state
+            if not _legacy_migrated(conn, base_index_path, db_path, state):
+                _write_legacy_json_tombstone(
+                    base_index_path, db_path, vault, atomic_write=atomic_write_fn, now_iso=now_iso,
+                )
+                conn.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_json', ?)", (str(base_index_path),))
+            stale, changed = _sync_delta(existing, entries, scoped_directories)
+            if stale or changed:
+                _apply_index_delta(
+                    conn, entries, existing, stale, changed, fts5,
+                    read_note_fn, redact_value_fn, redact_text_fn, note_title_fn, note_text_fn,
+                    clean_excerpt_fn, wikilink_targets_fn,
+                )
+            return db_path, fts5
+        except sqlite3.DatabaseError as exc:
+            raise IndexUnavailable("检索索引暂不可用") from exc
+        finally:
+            if conn is not None:
+                conn.close()
 
-        seen: set[str] = set()
-        updates: list[tuple[Any, ...]] = []
-        fts_updates: list[tuple[str, str, str]] = []
 
-        for path in paths:
+def _legacy_migrated(
+    conn: sqlite3.Connection, base: Path, db_path: Path,
+    state: tuple[bool, dict[str, tuple[int, int, int]]] | None,
+) -> bool:
+    if base.absolute() == db_path or base.suffix.lower() != ".json":
+        return True
+    if state is None:
+        return False
+    row = conn.execute("SELECT value FROM meta WHERE key='legacy_json'").fetchone()
+    return row is not None and row[0] == str(base)
+
+
+def _apply_index_delta(
+    conn: sqlite3.Connection,
+    entries: dict[str, tuple[Path, os.stat_result]],
+    existing: dict[str, tuple[int, int, int]],
+    stale: list[int],
+    changed: list[str],
+    fts5: bool,
+    read_note_fn: Callable[[Path], tuple[dict[str, Any], str]],
+    redact_value_fn: Callable[[Any], Any],
+    redact_text_fn: Callable[[str], str],
+    note_title_fn: Callable[[Path, dict[str, Any]], str],
+    note_text_fn: Callable[[Path, dict[str, Any], str], str],
+    clean_excerpt_fn: Callable[[str, int], str],
+    wikilink_targets_fn: Callable[[str], list[str]],
+) -> None:
+    updates = []
+    fts_updates = []
+    for relative in changed:
+        path, info = entries[relative]
+        try:
+            metadata, body = read_note_fn(path)
+        except (OSError, ValueError, UnicodeError):
+            if relative in existing:
+                stale.append(existing[relative][0])
+            continue
+        clean_meta = redact_value_fn(metadata) if isinstance(metadata, dict) else {}
+        if not isinstance(clean_meta, dict):
+            clean_meta = {}
+        clean_body = redact_text_fn(body)
+        title = note_title_fn(path, clean_meta)
+        project = str(clean_meta.get("project") or "")
+        project_path = str(clean_meta.get("project_path") or clean_meta.get("project_key") or "").strip()
+        resolved_pp = ""
+        if project_path:
             try:
-                relative = path.relative_to(vault).as_posix()
-                info = path.stat()
-            except (OSError, ValueError):
-                continue
-            seen.add(relative)
-            mtime_ns = int(info.st_mtime_ns)
-            size = int(info.st_size)
-            modified = float(info.st_mtime)
-            prev = existing.get(relative)
-            if prev is not None and prev == (mtime_ns, size):
-                continue
+                resolved_pp = str(Path(project_path).expanduser().resolve())
+            except (OSError, RuntimeError):
+                resolved_pp = ""
+        scope = str(clean_meta.get("scope") or "")
+        note_type = str(clean_meta.get("type") or "")
+        memory_type = str(clean_meta.get("memory_type") or "")
+        status = str(clean_meta.get("status") or "active")
+        source = str(clean_meta.get("source") or "")
+        managed_by = str(clean_meta.get("managed_by") or "")
+        tags = str(clean_meta.get("tags") or "")
+        excerpt = clean_excerpt_fn(clean_body, SEARCH_EXCERPT_CHARS)
+        haystack = note_text_fn(path, clean_meta, clean_body)
+        links = wikilink_targets_fn(clean_body)
+        meta_json = json.dumps(clean_meta, ensure_ascii=False, separators=(",", ":"))
+        links_json = json.dumps(links, ensure_ascii=False, separators=(",", ":"))
+        updates.append((
+            relative, info.st_mtime_ns, info.st_size, info.st_mtime, title, project, resolved_pp, scope,
+            clean_meta.get("context_role") == "project-overview" or clean_meta.get("project_overview") is True,
+            (project.strip() or (Path(project_path).name if project_path else "")).casefold(),
+            note_type, memory_type, status, source, managed_by, tags, excerpt,
+            meta_json, links_json, haystack,
+        ))
+        if fts5:
+            fts_updates.append((relative, extract_index_tokens(f"{title} {project} {tags}"),
+                                extract_index_tokens(clean_body)))
 
-            try:
-                metadata, body = read_note_fn(path)
-            except (OSError, ValueError, UnicodeError):
-                continue
-            clean_meta = redact_value_fn(metadata) if isinstance(metadata, dict) else {}
-            if not isinstance(clean_meta, dict):
-                clean_meta = {}
-            clean_body = redact_text_fn(body)
-            title = note_title_fn(path, clean_meta)
-            project = str(clean_meta.get("project") or "")
-            project_path = str(clean_meta.get("project_path") or clean_meta.get("project_key") or "")
-            resolved_pp = ""
-            if project_path:
-                try:
-                    resolved_pp = str(Path(project_path).expanduser().resolve())
-                except OSError:
-                    resolved_pp = ""
-            scope = str(clean_meta.get("scope") or "")
-            note_type = str(clean_meta.get("type") or "")
-            memory_type = str(clean_meta.get("memory_type") or "")
-            status = str(clean_meta.get("status") or "active")
-            source = str(clean_meta.get("source") or "")
-            managed_by = str(clean_meta.get("managed_by") or "")
-            tags = str(clean_meta.get("tags") or "")
-            excerpt = clean_excerpt_fn(clean_body, SEARCH_EXCERPT_CHARS)
-            haystack = note_text_fn(path, clean_meta, clean_body)
-            links = wikilink_targets_fn(clean_body)
-            meta_json = json.dumps(clean_meta, ensure_ascii=False, separators=(",", ":"))
-            links_json = json.dumps(links, ensure_ascii=False, separators=(",", ":"))
-            title_tok = extract_index_tokens(f"{title} {project} {tags}")
-            body_tok = extract_index_tokens(clean_body)
-            updates.append((
-                relative, mtime_ns, size, modified, title, project, resolved_pp, scope,
-                note_type, memory_type, status, source, managed_by, tags, excerpt,
-                meta_json, links_json, haystack,
-            ))
-            if fts5:
-                fts_updates.append((relative, title_tok, body_tok))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        affected = [(note_id,) for note_id in stale]
+        affected.extend((existing[row[0]][0],) for row in updates if row[0] in existing)
+        conn.executemany("DELETE FROM note_aliases WHERE note_id=?", affected)
+        if fts5:
+            conn.executemany("DELETE FROM notes_fts WHERE rowid=?", affected)
+        conn.executemany("DELETE FROM notes WHERE id=?", [(note_id,) for note_id in stale])
+        conn.executemany(
+            """INSERT INTO notes (
+                relative, mtime_ns, size, modified, title, project, project_path, scope, overview,
+                display_project, note_type, memory_type, status, source, managed_by, tags,
+                excerpt, metadata_json, wikilinks_json, haystack
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(relative) DO UPDATE SET mtime_ns=excluded.mtime_ns, size=excluded.size,
+                modified=excluded.modified, title=excluded.title, project=excluded.project,
+                project_path=excluded.project_path, scope=excluded.scope, overview=excluded.overview,
+                display_project=excluded.display_project, note_type=excluded.note_type,
+                memory_type=excluded.memory_type, status=excluded.status, source=excluded.source,
+                managed_by=excluded.managed_by, tags=excluded.tags, excerpt=excluded.excerpt,
+                metadata_json=excluded.metadata_json, wikilinks_json=excluded.wikilinks_json,
+                haystack=excluded.haystack""",
+            updates,
+        )
+        ids = {
+            rel: conn.execute("SELECT id FROM notes WHERE relative=?", (rel,)).fetchone()[0]
+            for rel, *_ in updates
+        }
+        conn.executemany(
+            "INSERT INTO note_aliases (alias, note_id) VALUES (?,?)",
+            ((key, ids[rel]) for rel, _, _, _, title, *_ in updates for key in _reference_keys(rel, title)),
+        )
+        if fts5:
+            conn.executemany(
+                "INSERT INTO notes_fts (rowid, relative, title_tokens, body_tokens) VALUES (?,?,?,?)",
+                ((ids[rel], rel, title, body) for rel, title, body in fts_updates),
+            )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
-        # Prune deleted files within scanned scope.
-        stale: list[str] = []
-        if scoped_directories:
-            prefixes = [d.replace("\\", "/").strip("/") for d in scoped_directories if str(d).strip()]
-            for rel in existing:
-                if rel in seen:
-                    continue
-                if any(rel == p or rel.startswith(p + "/") for p in prefixes):
-                    if not (vault / rel).is_file():
-                        stale.append(rel)
-        else:
-            for rel in existing:
-                if rel not in seen and not (vault / rel).is_file():
-                    stale.append(rel)
 
-        if updates or stale:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                if stale:
-                    conn.executemany("DELETE FROM notes WHERE relative=?", [(rel,) for rel in stale])
-                    if fts5:
-                        conn.executemany("DELETE FROM notes_fts WHERE relative=?", [(rel,) for rel in stale])
-                if updates:
-                    conn.executemany(
-                        """INSERT OR REPLACE INTO notes (
-                            relative, mtime_ns, size, modified, title, project, project_path, scope,
-                            note_type, memory_type, status, source, managed_by, tags, excerpt,
-                            metadata_json, wikilinks_json, haystack
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        updates,
-                    )
-                    if fts5:
-                        conn.executemany(
-                            "DELETE FROM notes_fts WHERE relative=?",
-                            [(row[0],) for row in fts_updates],
-                        )
-                        conn.executemany(
-                            "INSERT INTO notes_fts (relative, title_tokens, body_tokens) VALUES (?,?,?)",
-                            fts_updates,
-                        )
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
-        return db_path, fts5
+@contextmanager
+def _read_index(db_path: Path) -> Iterator[sqlite3.Connection | None]:
+    conn = None
+    fd = None
+    try:
+        _guard_index_path(db_path)
+        lock_path = db_path.with_name(db_path.name + ".lock")
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            pass  # First open or an index written by the previous version.
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        conn = _open_index_db(db_path, writable=False)
+        yield conn
+    except sqlite3.DatabaseError as exc:
+        raise IndexUnavailable("检索索引暂不可读") from exc
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        if fd is not None:
+            os.close(fd)
 
 
 def _fts_match_expression(parsed_query: dict[str, Any]) -> str:
@@ -816,157 +959,255 @@ def _fts_match_expression(parsed_query: dict[str, Any]) -> str:
     return " OR ".join(deduped[:96])
 
 
+def _candidate_filters(
+    directories: Iterable[str] | None,
+    project_lower: str,
+    resolved_project_path: str | None,
+    memory_type: str,
+    include_inactive: bool,
+    include_sessions: bool,
+    has_query: bool,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    dirs = [_directory_prefix(d) for d in directories or ()]
+    if dirs and "." not in dirs:
+        dir_clauses: list[str] = []
+        for directory in dirs:
+            escaped = directory.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            # LIKE is ASCII case-insensitive; the literal prefix guard matches the scan.
+            dir_clauses.append("(n.relative = ? OR (n.relative LIKE ? ESCAPE '\\' AND instr(n.relative, ?) = 1))")
+            params.extend([directory, escaped + "/%", directory + "/"])
+        clauses.append(f"({' OR '.join(dir_clauses)})")
+
+    if not include_inactive:
+        clauses.append("n.status NOT IN ('superseded', 'revoked', 'conflict', 'ignored', 'pending')")
+    requested = memory_type.casefold()
+    if requested in {"validation", "test-fixture"}:
+        clauses.append("(lower(n.note_type) = ? OR lower(n.memory_type) = ?)")
+        params.extend([requested, requested])
+    else:
+        clauses.append("lower(n.note_type) NOT IN ('validation', 'test-fixture')")
+        clauses.append("lower(n.memory_type) NOT IN ('validation', 'test-fixture')")
+        if requested:
+            clauses.append("akb_casefold(coalesce(nullif(n.memory_type, ''), n.note_type)) = ?")
+            params.append(requested)
+    if not include_sessions:
+        clauses.append("n.note_type != 'session-evidence'")
+    if resolved_project_path is not None:
+        if has_query:
+            clauses.append(
+                "(n.project_path = ? OR (n.scope = 'user' AND n.display_project = '' AND n.project_path = ''))"
+            )
+        else:
+            clauses.append("(n.project_path = ? AND n.scope != 'user')")
+        params.append(resolved_project_path)
+    elif project_lower:
+        if has_query:
+            clauses.append(
+                "(n.display_project = ? OR (n.scope != 'project' AND n.display_project = '' AND n.project_path = ''))"
+            )
+        else:
+            clauses.append("(n.display_project = ? AND n.scope != 'user')")
+        params.append(project_lower.casefold())
+    return " AND ".join(clauses) or "1=1", params
+
+
+def _text_candidates(
+    conn: sqlite3.Connection,
+    fts5: bool,
+    parsed_query: dict[str, Any],
+    filter_sql: str,
+    params: list[Any],
+    candidate_limit: int,
+) -> Iterator[tuple[Any, ...]]:
+    fields = "n.id, n.relative, n.modified, n.title, n.project, n.overview, n.haystack"
+    match_expr = _fts_match_expression(parsed_query)
+    if not fts5:
+        yield from conn.execute(f"SELECT {fields} FROM notes n WHERE {filter_sql}", params)
+        return
+    if match_expr:
+        yield from conn.execute(
+            f"""SELECT {fields} FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
+                WHERE notes_fts MATCH ? AND {filter_sql}
+                ORDER BY bm25(notes_fts, 0.0, 4.0, 1.0), n.modified DESC, n.relative
+                LIMIT ?""",
+            [match_expr, *params, candidate_limit],
+        )
+
+    # unicode61 only matches tokens/prefixes. Supply embedded Latin terms (such
+    # as needle in xneedle) to the same scorer, without rehydrating FTS matches.
+    terms = list(dict.fromkeys([
+        *parsed_query["latin_exact"], *(t for t in parsed_query["latin_subwords"] if len(t) >= 2),
+    ]))[:96]
+    if parsed_query["cjk_spans"]:
+        # In mixed queries, tiny embedded fragments (one in exponential)
+        # can drown out relevant CJK matches. FTS still handles short tokens.
+        terms = [term for term in terms if len(term) >= 4]
+    if not terms:
+        return
+    body_match = " OR ".join("instr(n.haystack, ?) > 0" for _ in terms)
+    title_match = " OR ".join("instr(lower(n.title), ?) > 0" for _ in terms)
+    not_in_fts = "AND n.id NOT IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?)" if match_expr else ""
+    yield from conn.execute(
+        f"""SELECT {fields} FROM notes n
+            WHERE {filter_sql} AND ({body_match}) {not_in_fts}
+            ORDER BY ({title_match}) DESC, n.modified DESC, n.relative
+            LIMIT ?""",
+        [*params, *terms, *([match_expr] if match_expr else []), *terms, candidate_limit],
+    )
+
+
+def _rank_candidate_ids(
+    conn: sqlite3.Connection,
+    fts5: bool,
+    parsed_query: dict[str, Any],
+    prefixes: tuple[str, str, str, str],
+    project_lower: str,
+    filter_sql: str,
+    params: list[Any],
+    candidate_limit: int,
+    page_size: int,
+) -> Iterator[tuple[int, int]]:
+    if parsed_query["raw"]:
+        ranked = []
+        for note_id, relative, modified, title, project, overview, haystack in _text_candidates(
+            conn, fts5, parsed_query, filter_sql, params, candidate_limit,
+        ):
+            score = score_note_record(
+                title_lower=title.lower(), haystack_lower=haystack, relative=relative,
+                metadata={"project": project, "project_overview": bool(overview)},
+                parsed_query=parsed_query, project_lower=project_lower, prefixes=prefixes,
+            )
+            if score > 0:
+                ranked.append((score, modified, relative, note_id))
+        ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        yield from ((note_id, score) for score, _, _, note_id in ranked)
+        return
+
+    # Empty queries need only metadata. Page in final rank order so publication
+    # checks can reject any number of stale rows without losing valid results.
+    conn.create_function("akb_lower", 1, str.lower, deterministic=True)
+    for offset in range(0, 2**63 - 1, page_size):
+        batch = conn.execute(
+            f"""SELECT n.id, 1 +
+                    CASE WHEN instr(n.relative, ?) = 1 THEN 10
+                         WHEN instr(n.relative, ?) = 1 THEN 8
+                         WHEN instr(n.relative, ?) = 1 THEN 7
+                         WHEN instr(n.relative, ?) = 1 THEN -1 ELSE 0 END +
+                    CASE WHEN ? != '' AND akb_lower(trim(n.project)) = ? THEN 8 ELSE 0 END +
+                    CASE WHEN ? != '' AND n.overview THEN 4 ELSE 0 END AS score
+                FROM notes n WHERE {filter_sql}
+                ORDER BY score DESC, n.modified DESC, n.relative
+                LIMIT ? OFFSET ?""",
+            [*prefixes, project_lower, project_lower, project_lower, *params, page_size, offset],
+        ).fetchall()
+        yield from batch
+        if len(batch) < page_size:
+            break
+
+
 def query_candidates(
     db_path: Path,
     fts5: bool,
     *,
     parsed_query: dict[str, Any],
+    prefixes: tuple[str, str, str, str],
     directories: Iterable[str] | None = None,
-    project: str = "",
+    project_lower: str = "",
+    resolved_project_path: str | None = None,
     memory_type: str = "",
     include_inactive: bool = False,
     include_sessions: bool = False,
     candidate_limit: int = 2000,
-) -> list[dict[str, Any]]:
-    """Fetch candidate rows from SQLite index using FTS5 MATCH or metadata scan."""
-    conn = _open_index_db(db_path, writable=False)
-    if conn is None:
-        return []
-    try:
-        where_clauses: list[str] = []
-        params: list[Any] = []
-        if directories:
-            dir_clauses: list[str] = []
-            for directory in directories:
-                norm = str(directory).replace("\\", "/").strip("/")
-                if not norm:
-                    continue
-                dir_clauses.append("(n.relative = ? OR n.relative LIKE ?)")
-                params.extend([norm, norm + "/%"])
-            if dir_clauses:
-                where_clauses.append(f"({' OR '.join(dir_clauses)})")
-
-        if not include_inactive:
-            where_clauses.append("n.status NOT IN ('superseded', 'revoked', 'conflict', 'ignored', 'pending')")
-        requested_type = memory_type.casefold()
-        if requested_type not in {"validation", "test-fixture"}:
-            where_clauses.append("lower(n.note_type) NOT IN ('validation', 'test-fixture')")
-            where_clauses.append("lower(n.memory_type) NOT IN ('validation', 'test-fixture')")
-        if not include_sessions:
-            where_clauses.append("n.note_type != 'session-evidence'")
-        if project.strip():
-            project_path = Path(project.strip())
-            if project_path.is_absolute():
-                try:
-                    resolved = str(project_path.expanduser().resolve())
-                    where_clauses.append(
-                        "(n.project_path = ? OR (n.scope != 'project' AND n.project = '' AND n.project_path = ''))"
-                    )
-                    params.append(resolved)
-                except OSError:
-                    pass
-
-        filter_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
-
-        rows = []
-        if parsed_query["raw"] and fts5:
-            match_expr = _fts_match_expression(parsed_query)
-            if not match_expr:
-                return []
-            sql = f"""
-                SELECT n.relative, n.modified, n.title, n.excerpt, n.metadata_json, n.haystack,
-                       bm25(notes_fts, 4.0, 1.0) AS fts_rank
-                FROM notes_fts
-                JOIN notes n ON n.relative = notes_fts.relative
-                WHERE notes_fts MATCH ? AND {filter_sql}
-                ORDER BY fts_rank ASC, n.modified DESC
-                LIMIT ?
-            """
-            rows = conn.execute(sql, [match_expr, *params, max(200, candidate_limit)]).fetchall()
-        elif parsed_query["raw"]:
-            sql = f"""
-                SELECT n.relative, n.modified, n.title, n.excerpt, n.metadata_json, n.haystack, 0.0
-                FROM notes n
-                WHERE {filter_sql}
-                ORDER BY n.modified DESC
-            """
-            rows = conn.execute(sql, params).fetchall()
-        else:
-            sql = f"""
-                SELECT n.relative, n.modified, n.title, n.excerpt, n.metadata_json, '', 0.0
-                FROM notes n
-                WHERE {filter_sql}
-                ORDER BY n.modified DESC
-            """
-            rows = conn.execute(sql, params).fetchall()
-
-        results: list[dict[str, Any]] = []
-        for rel, modified, title, excerpt, meta_json, haystack, _ in rows:
-            try:
-                metadata = json.loads(meta_json)
-            except json.JSONDecodeError:
-                metadata = {}
-            results.append({
-                "relative": rel,
-                "modified": float(modified),
-                "title": title,
-                "excerpt": excerpt,
-                "metadata": metadata if isinstance(metadata, dict) else {},
-                "haystack": haystack,
-            })
-        return results
-    finally:
-        conn.close()
-
-
-def lookup_reference_candidates(db_path: Path, reference_key: str) -> list[str]:
-    """Find candidate relative paths by case-insensitive relative path, filename, stem, or title."""
-    conn = _open_index_db(db_path, writable=False)
-    if conn is None:
-        return []
-    try:
-        key = reference_key.replace("\\", "/").strip("/").casefold()
-        candidates_keys = {key}
-        if not key.endswith(".md"):
-            candidates_keys.add(f"{key}.md")
-        matches: list[str] = []
-        for rel, title in conn.execute("SELECT relative, title FROM notes"):
-            norm = rel.replace("\\", "/").casefold()
-            norm_no_ext = norm[:-3] if norm.endswith(".md") else norm
-            name = norm.rsplit("/", 1)[-1]
-            stem = name[:-3] if name.endswith(".md") else name
-            title_cf = (title or "").casefold()
-            if candidates_keys & {norm, norm_no_ext, name, stem, title_cf}:
-                matches.append(rel)
-        return list(dict.fromkeys(matches))
-    finally:
-        conn.close()
-
-
-def load_link_graph_rows(db_path: Path) -> dict[str, dict[str, Any]]:
-    """Load cached title, metadata summary, and wikilinks for all indexed notes."""
-    conn = _open_index_db(db_path, writable=False)
-    if conn is None:
-        return {}
-    try:
-        graph: dict[str, dict[str, Any]] = {}
-        for rel, title, meta_json, links_json, excerpt in conn.execute(
-            "SELECT relative, title, metadata_json, wikilinks_json, excerpt FROM notes"
-        ):
-            try:
-                metadata = json.loads(meta_json)
-            except json.JSONDecodeError:
-                metadata = {}
-            try:
-                links = json.loads(links_json)
-            except json.JSONDecodeError:
-                links = []
-            graph[rel] = {
-                "title": title,
-                "metadata": metadata if isinstance(metadata, dict) else {},
-                "wikilinks": links if isinstance(links, list) else [],
-                "excerpt": excerpt,
+    page_size: int = 8,
+    vault: Path | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Rank lightweight rows, loading excerpts and full metadata only in result pages."""
+    with _read_index(db_path) as conn:
+        _verify_owner(conn, vault)
+        assert conn is not None
+        conn.create_function("akb_casefold", 1, str.casefold, deterministic=True)
+        filter_sql, params = _candidate_filters(
+            directories, project_lower, resolved_project_path, memory_type,
+            include_inactive, include_sessions, bool(parsed_query["raw"]),
+        )
+        ranked = _rank_candidate_ids(
+            conn, fts5, parsed_query, prefixes, project_lower,
+            filter_sql, params, max(1, candidate_limit), page_size,
+        )
+        while batch := list(islice(ranked, page_size)):
+            placeholders = ",".join("?" for _ in batch)
+            rows = {
+                note_id: (rel, modified, title, excerpt, meta_json)
+                for note_id, rel, modified, title, excerpt, meta_json in conn.execute(
+                    f"""SELECT id, relative, modified, title, excerpt, metadata_json
+                        FROM notes WHERE id IN ({placeholders})""",
+                    [note_id for note_id, _ in batch],
+                )
             }
+            for note_id, score in batch:
+                rel, modified, title, excerpt, meta_json = rows[note_id]
+                metadata = json.loads(meta_json)
+                if not isinstance(metadata, dict):
+                    raise IndexUnavailable("检索索引的笔记元数据无效")
+                yield {
+                    "relative": rel, "modified": modified, "title": title,
+                    "excerpt": excerpt, "metadata": metadata, "score": score,
+                }
+
+
+def _verify_owner(conn: sqlite3.Connection | None, vault: Path | None) -> None:
+    if conn is None:
+        raise IndexUnavailable("检索索引不存在")
+    conn.execute("BEGIN")
+    if vault is not None and conn.execute("SELECT value FROM meta WHERE key='vault'").fetchone() != (str(vault),):
+        raise IndexUnavailable("检索索引的 Vault 已变化")
+
+
+def lookup_reference_candidates(db_path: Path, reference_key: str, *, vault: Path | None = None) -> list[str]:
+    """Look up normalized relative paths, filenames, stems, or titles."""
+    with _read_index(db_path) as conn:
+        _verify_owner(conn, vault)
+        assert conn is not None
+        key = reference_key.replace("\\", "/").strip("/").casefold()
+        return [rel for (rel,) in conn.execute(
+            """SELECT DISTINCT n.relative FROM note_aliases a JOIN notes n ON n.id = a.note_id
+               WHERE a.alias IN (?, ?) ORDER BY n.relative""",
+            (key, key if key.endswith(".md") else f"{key}.md"),
+        )]
+
+
+def load_link_graph_rows(
+    db_path: Path, *, vault: Path | None = None, summaries: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Load cached title, metadata summary, and wikilinks for all indexed notes."""
+    with _read_index(db_path) as conn:
+        _verify_owner(conn, vault)
+        assert conn is not None
+        graph: dict[str, dict[str, Any]] = {}
+        fields = "relative, title, wikilinks_json" + (", metadata_json, excerpt" if summaries else "")
+        for rel, title, links_json, *summary in conn.execute(f"SELECT {fields} FROM notes"):
+            links = json.loads(links_json)
+            graph[rel] = {"title": title, "wikilinks": links if isinstance(links, list) else []}
+            if summary:
+                metadata = json.loads(summary[0])
+                graph[rel].update(metadata=metadata if isinstance(metadata, dict) else {}, excerpt=summary[1])
         return graph
-    finally:
-        conn.close()
+
+
+def load_note_summaries(
+    db_path: Path, relatives: list[str], *, vault: Path,
+) -> dict[str, dict[str, Any]]:
+    """Fetch metadata and excerpts only for graph nodes returned to the caller."""
+    with _read_index(db_path) as conn:
+        _verify_owner(conn, vault)
+        assert conn is not None
+        placeholders = ",".join("?" for _ in relatives)
+        return {
+            rel: {"title": title, "excerpt": excerpt, "metadata": json.loads(meta_json)}
+            for rel, title, excerpt, meta_json in conn.execute(
+                f"SELECT relative, title, excerpt, metadata_json FROM notes WHERE relative IN ({placeholders})",
+                relatives,
+            )
+        }

@@ -14,12 +14,14 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -383,25 +385,19 @@ def note_title(path: Path, metadata: dict[str, Any]) -> str:
 
 
 def _minimal_directory_roots(vault: Path, directories: Iterable[str]) -> list[Path]:
-    normalized: list[str] = []
-    for raw in directories:
-        item = str(raw).replace("\\", "/").strip("/")
-        if not item:
-            continue
-        if item == ".":
-            return [vault]
-        normalized.append(item)
-    unique = sorted(set(normalized), key=lambda s: (len(s), s))
-    kept: list[str] = []
-    for item in unique:
-        if any(item == parent or item.startswith(parent + "/") for parent in kept):
-            continue
-        kept.append(item)
+    normalized = sorted({str(item).strip("/") for item in directories if str(item).strip("/")})
     roots: list[Path] = []
-    for item in kept:
-        safe = _safe_vault_path(vault / item)
-        if safe is not None:
-            roots.append(safe)
+    for item in sorted(normalized, key=len):
+        parts = Path(item).parts
+        if ".." in parts or {".git", ".obsidian"}.intersection(parts):
+            continue
+        path = vault / item
+        if any(root == path or root in path.parents for root in roots):
+            continue
+        # Explicitly configured roots must not enter a symlinked directory.
+        if any((vault.joinpath(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)):
+            continue
+        roots.append(path)
     return roots
 
 
@@ -410,86 +406,91 @@ def _walk_markdown_roots(
     roots: Iterable[Path],
     excluded: list[str],
     included: list[str],
-) -> Iterable[Path]:
-    seen: set[Path] = set()
-    vault_resolved = vault.resolve()
-    for root in roots:
-        if not root.exists():
+) -> Iterable[tuple[Path, os.stat_result]]:
+    stack = list(reversed(list(roots)))
+    while stack:
+        root = stack.pop()
+        relative = root.relative_to(vault).as_posix()
+        if _matches_directory_rule(relative, excluded):
             continue
-        if root.is_file():
-            if root.suffix.lower() == ".md" and root.name.lower() != "readme.md":
-                rel = root.resolve().relative_to(vault_resolved).as_posix()
-                if not _matches_directory_rule(rel, excluded) and (
-                    not included or _matches_directory_rule(rel, included)
-                ):
-                    if root not in seen:
-                        seen.add(root)
-                        yield root
+        if included and not (
+            relative == "." or _matches_directory_rule(relative, included)
+            or any(_matches_directory_rule(item, [relative]) for item in included)
+        ):
             continue
-        for dirpath, dirs, files in os.walk(root, followlinks=False):
-            current = Path(dirpath)
+        try:
+            with os.scandir(root) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+        except NotADirectoryError:
             try:
-                rel_dir = current.resolve().relative_to(vault_resolved).as_posix()
-            except ValueError:
-                dirs[:] = []
+                info = root.lstat()
+            except OSError:
                 continue
-            if rel_dir == ".":
-                rel_dir = ""
-            kept_dirs: list[str] = []
-            for d in sorted(dirs):
-                if d in {".git", ".obsidian"} or (current / d).is_symlink():
+            if stat.S_ISREG(info.st_mode) and _markdown_name(root.name):
+                yield root, info
+            continue
+        except FileNotFoundError:
+            continue
+        dirs = []
+        for entry in children:
+            if entry.name in {".git", ".obsidian"}:
+                continue
+            rel = entry.name if relative == "." else f"{relative}/{entry.name}"
+            if _matches_directory_rule(rel, excluded):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                dirs.append(Path(entry.path))
+            elif _markdown_name(entry.name) and (not included or _matches_directory_rule(rel, included)):
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
                     continue
-                child_rel = f"{rel_dir}/{d}".lstrip("/")
-                if _matches_directory_rule(child_rel, excluded):
-                    continue
-                kept_dirs.append(d)
-            dirs[:] = kept_dirs
-            for name in sorted(files):
-                if not name.lower().endswith(".md") or name.lower() == "readme.md":
-                    continue
-                candidate = current / name
-                if candidate.is_symlink():
-                    continue
-                rel = f"{rel_dir}/{name}".lstrip("/")
-                if included and not _matches_directory_rule(rel, included):
-                    continue
-                if candidate not in seen:
-                    seen.add(candidate)
-                    yield candidate
+                if stat.S_ISREG(info.st_mode):
+                    yield Path(entry.path), info
+        stack.extend(reversed(dirs))
+
+
+def _markdown_name(name: str) -> bool:
+    return name.lower().endswith(".md") and name.lower() != "readme.md"
+
+
+def _iter_note_entries(
+    vault: Path, config: dict[str, Any], directories: Iterable[str] | None = None,
+) -> Iterable[tuple[Path, os.stat_result]]:
+    excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
+    included = []
+    if config.get("search_all_markdown"):
+        included = [str(item).strip() for item in config.get("search_include_directories", []) if str(item).strip()]
+        configured = ["."]
+    else:
+        configured = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
+    if directories:
+        # Walk the intersection rather than scanning every configured root.
+        configured = [
+            right if _matches_directory_rule(right, [left]) else left
+            for left in configured for right in directories
+            if _matches_directory_rule(left, [right]) or _matches_directory_rule(right, [left])
+        ]
+    yield from _walk_markdown_roots(vault, _minimal_directory_roots(vault, configured), excluded, included)
 
 
 def iter_notes(*, readonly: bool = False, directories: Iterable[str] | None = None) -> Iterable[Path]:
     vault = vault_path() if readonly else ensure_vault()
-    if not vault.is_dir():
-        return
-    config = load_config()
-    dir_filter = [str(item) for item in directories if str(item).strip()] if directories else None
-    if config.get("search_all_markdown"):
-        excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
-        included = [str(item).strip() for item in config.get("search_include_directories", []) if str(item).strip()]
-        roots = _minimal_directory_roots(vault, dir_filter) if dir_filter else [vault]
-        for path in _walk_markdown_roots(vault, roots, excluded, included):
-            if not dir_filter or _note_in_directories(path.relative_to(vault).as_posix(), dir_filter):
-                yield path
-        return
-    configured = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
-    roots = _minimal_directory_roots(vault, configured)
-    for path in _walk_markdown_roots(vault, roots, [".git", ".obsidian"], []):
-        if not dir_filter or _note_in_directories(path.relative_to(vault).as_posix(), dir_filter):
-            yield path
+    filters = [str(item) for item in directories if str(item).strip()] if directories else None
+    for path, _ in _iter_note_entries(vault, load_config(), filters):
+        yield path
 
 
 def _relative_in_search_scope(relative: str, config: dict[str, Any]) -> bool:
-    if Path(relative).name.lower() == "readme.md":
+    path = Path(relative)
+    if path.is_absolute() or {"..", ".git", ".obsidian"}.intersection(path.parts) or not _markdown_name(path.name):
+        return False
+    excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
+    if _matches_directory_rule(relative, excluded):
         return False
     if config.get("search_all_markdown"):
-        excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
         included = [str(item).strip() for item in config.get("search_include_directories", []) if str(item).strip()]
-        if _matches_directory_rule(relative, excluded):
-            return False
-        if included and not _matches_directory_rule(relative, included):
-            return False
-        return True
+        return not included or _matches_directory_rule(relative, included)
     configured = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
     return _matches_directory_rule(relative, [str(item) for item in configured if str(item).strip()])
 
@@ -497,13 +498,14 @@ def _relative_in_search_scope(relative: str, config: dict[str, Any]) -> bool:
 def iter_all_notes() -> Iterable[Path]:
     """Iterate all Vault Markdown for link validation, independent of search scope."""
     vault = ensure_vault()
-    yield from _walk_markdown_roots(vault, [vault], [".git", ".obsidian"], [])
+    for path, _ in _walk_markdown_roots(vault, [vault], [], []):
+        yield path
 
 
 def _matches_directory_rule(relative: str, rules: Iterable[str]) -> bool:
-    normalized_relative = relative.replace("\\", "/").strip("/")
+    normalized_relative = str(relative).strip("/")
     for rule in rules:
-        normalized = str(rule).replace("\\", "/").strip("/")
+        normalized = str(rule).strip("/")
         if normalized in {"", "."}:
             return True
         if normalized_relative == normalized or normalized_relative.startswith(f"{normalized}/"):
@@ -567,18 +569,11 @@ def search_index_path() -> Path:
     return ROOT / ".distiller" / SEARCH_INDEX_NAME
 
 
-def _stat_note(path: Path) -> tuple[int, int, float]:
-    try:
-        info = path.stat()
-        return int(info.st_mtime_ns), int(info.st_size), float(info.st_mtime)
-    except OSError:
-        return 0, 0, 0.0
-
-
 def _sync_search_index(
     vault: Path,
-    paths: list[Path],
+    paths: Iterable[Path],
     *,
+    path_stats: dict[Path, os.stat_result] | None = None,
     scoped_directories: Iterable[str] | None = None,
 ) -> tuple[Path, bool]:
     global _SEARCH_INDEX_MEM, _SEARCH_INDEX_MEM_KEY
@@ -588,6 +583,7 @@ def _sync_search_index(
         vault=vault,
         base_index_path=base_path,
         paths=paths,
+        path_stats=path_stats,
         read_note_fn=read_note,
         redact_value_fn=redact_value,
         redact_text_fn=redact_text,
@@ -604,25 +600,15 @@ def _sync_search_index(
     return db_path, fts5
 
 
-def _note_in_directories(relative: str, directories: Iterable[str] | None) -> bool:
-    if not directories:
-        return True
-    return any(
-        relative == directory.rstrip("/") or relative.startswith(directory.rstrip("/") + "/")
-        for directory in directories
-        if str(directory).strip()
-    )
-
-
 def _note_matches_filters(
     metadata: dict[str, Any],
     *,
-    project: str,
     project_lower: str,
     resolved_project_path: str | None,
     memory_type: str,
     include_inactive: bool,
     include_sessions: bool,
+    has_query: bool,
 ) -> bool:
     if not include_inactive and str(metadata.get("status") or "active") in {
         "superseded", "revoked", "conflict", "ignored", "pending"
@@ -645,21 +631,20 @@ def _note_matches_filters(
         return False
     note_project = str(metadata.get("project") or "").strip()
     note_project_path = str(metadata.get("project_path") or metadata.get("project_key") or "").strip()
+    scope = str(metadata.get("scope") or "")
+    if resolved_project_path is not None:
+        if note_project_path and (has_query or scope != "user"):
+            try:
+                return str(Path(note_project_path).expanduser().resolve()) == resolved_project_path
+            except (OSError, RuntimeError):
+                return False
+        return has_query and scope == "user" and not (note_project or note_project_path)
     if project_lower:
-        project_scoped = metadata.get("scope") == "project" or bool(note_project or note_project_path)
-        if project_scoped:
-            if resolved_project_path is not None:
-                if not note_project_path:
-                    return False
-                try:
-                    if str(Path(note_project_path).expanduser().resolve()) != resolved_project_path:
-                        return False
-                except OSError:
-                    return False
-            else:
-                display_name = note_project or (Path(note_project_path).name if note_project_path else "")
-                if not display_name or display_name.casefold() != project_lower:
-                    return False
+        display_name = note_project or (Path(note_project_path).name if note_project_path else "")
+        if not has_query or scope == "project" or note_project or note_project_path:
+            return bool(display_name) and display_name.casefold() == project_lower.casefold() and (
+                has_query or scope != "user"
+            )
     return True
 
 
@@ -744,9 +729,11 @@ def search_notes(
         except OSError:
             resolved_project_path = project.strip()
 
-    vault = vault_path()
     config = load_config()
-    if not vault.exists() and config.get("vault_path_source") != "config":
+    vault = Path(config["vault_path"])
+    if not vault.is_dir():
+        if config.get("vault_path_source") == "config":
+            raise RuntimeError(f"Obsidian Vault 不存在：{vault}；请检查 vault_path 或打开 Obsidian Vault")
         return []
     prefixes = (
         configured_directory_from(config, "patterns_directory").rstrip("/") + "/",
@@ -754,116 +741,67 @@ def search_notes(
         configured_directory_from(config, "decisions_directory").rstrip("/") + "/",
         configured_directory_from(config, "session_directory").rstrip("/") + "/",
     )
-    use_cache = search_cache_enabled()
     dir_filter = [str(d) for d in directories if str(d).strip()] if directories else None
+    entries = dict(_iter_note_entries(vault, config, dir_filter))
+    target_limit = max(1, min(limit, 50))
+    filters = dict(
+        project_lower=project_lower, resolved_project_path=resolved_project_path,
+        memory_type=memory_type, include_inactive=include_inactive, include_sessions=include_sessions,
+    )
+
+    if search_cache_enabled():
+        try:
+            db_path, fts5 = _sync_search_index(vault, entries, path_stats=entries, scoped_directories=dir_filter)
+            with closing(search_index.query_candidates(
+                db_path, fts5, parsed_query=parsed_query, directories=dir_filter,
+                prefixes=prefixes, vault=vault, page_size=target_limit, **filters,
+            )) as rows:
+                return _validated_search_results(rows, entries, vault, target_limit, include_inactive)
+        except (sqlite3.Error, OSError, ValueError):
+            pass
 
     candidates: list[dict[str, Any]] = []
-    if use_cache:
-        notes_paths = list(iter_notes(directories=dir_filter))
+    for path, info in entries.items():
+        relative = path.relative_to(vault).as_posix()
+        if not _live_visible_note(path, vault):
+            continue
         try:
-            db_path, fts5 = _sync_search_index(vault, notes_paths, scoped_directories=dir_filter)
-            rows = search_index.query_candidates(
-                db_path,
-                fts5,
-                parsed_query=parsed_query,
-                directories=dir_filter,
-                project=project,
-                memory_type=memory_type,
-                include_inactive=include_inactive,
-                include_sessions=include_sessions,
-            )
-            for row in rows:
-                metadata = row["metadata"]
-                if not _note_matches_filters(
-                    metadata,
-                    project=project,
-                    project_lower=project_lower,
-                    resolved_project_path=resolved_project_path,
-                    memory_type=memory_type,
-                    include_inactive=include_inactive,
-                    include_sessions=include_sessions,
-                ):
-                    continue
-                relative = str(row["relative"])
-                title = str(row["title"] or "")
-                haystack = str(row["haystack"] or "")
-                score = search_index.score_note_record(
-                    title_lower=title.lower(),
-                    haystack_lower=haystack.lower(),
-                    relative=relative,
-                    metadata=metadata,
-                    parsed_query=parsed_query,
-                    project_lower=project_lower,
-                    prefixes=prefixes,
-                )
-                if parsed_query["raw"] and score <= 0:
-                    continue
-                candidates.append(
-                    {
-                        "path": vault / relative,
-                        "relative": relative,
-                        "metadata": metadata,
-                        "body": str(row["excerpt"] or ""),
-                        "title": title,
-                        "score": score,
-                        "modified": float(row["modified"] or 0.0),
-                    }
-                )
-        except (sqlite3.Error, OSError, ValueError):
-            use_cache = False
-
-    if not use_cache:
-        for path in iter_notes(directories=dir_filter):
-            relative = path.relative_to(vault).as_posix()
             metadata, body = read_note(path)
-            metadata = redact_value(metadata) if isinstance(metadata, dict) else {}
-            if not _note_matches_filters(
-                metadata,
-                project=project,
-                project_lower=project_lower,
-                resolved_project_path=resolved_project_path,
-                memory_type=memory_type,
-                include_inactive=include_inactive,
-                include_sessions=include_sessions,
-            ):
-                continue
-            clean_body = redact_text(body)
-            title = note_title(path, metadata)
-            haystack = note_text(path, metadata, clean_body)
-            _, _, modified = _stat_note(path)
-            score = search_index.score_note_record(
-                title_lower=title.lower(),
-                haystack_lower=haystack.lower(),
-                relative=relative,
-                metadata=metadata,
-                parsed_query=parsed_query,
-                project_lower=project_lower,
-                prefixes=prefixes,
-            )
-            if parsed_query["raw"] and score <= 0:
-                continue
-            candidates.append(
-                {
-                    "path": path,
-                    "relative": relative,
-                    "metadata": metadata,
-                    "body": clean_excerpt(clean_body, SEARCH_EXCERPT_CHARS),
-                    "title": title,
-                    "score": score,
-                    "modified": modified,
-                }
-            )
+        except OSError:
+            continue
+        metadata = redact_value(metadata) if isinstance(metadata, dict) else {}
+        if not _note_matches_filters(metadata, has_query=bool(parsed_query["raw"]), **filters):
+            continue
+        clean_body = redact_text(body)
+        title = note_title(path, metadata)
+        score = search_index.score_note_record(
+            title_lower=title.lower(), haystack_lower=note_text(path, metadata, clean_body),
+            relative=relative, metadata=metadata, parsed_query=parsed_query,
+            project_lower=project_lower, prefixes=prefixes,
+        )
+        if parsed_query["raw"] and score <= 0:
+            continue
+        candidates.append({
+            "relative": relative, "metadata": metadata, "excerpt": clean_excerpt(clean_body, SEARCH_EXCERPT_CHARS),
+            "title": title, "score": score, "modified": info.st_mtime,
+        })
+    candidates.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
+    return _validated_search_results(candidates, entries, vault, target_limit, include_inactive)
 
-    candidates.sort(key=lambda item: (item["score"], item["modified"]), reverse=True)
 
-    target_limit = max(1, min(limit, 50))
+def _validated_search_results(
+    candidates: Iterable[dict[str, Any]], visible_paths: dict[Path, os.stat_result],
+    vault: Path, limit: int, include_inactive: bool,
+) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     published_paths: set[str] | None = None
     distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]] = {}
     for item in candidates:
         metadata = item["metadata"]
         relative = item["relative"]
-        path = item["path"]
+        path = vault / relative
+        if path not in visible_paths or not _live_visible_note(path, vault):
+            continue
         if not include_inactive and metadata.get("managed_by") == "akb-sync":
             from memory_sync import published_notes
 
@@ -882,13 +820,13 @@ def search_notes(
                 "path": path,
                 "relative": relative,
                 "metadata": redact_value(metadata),
-                "body": redact_text(item["body"]),
+                "body": redact_text(item["excerpt"]),
                 "title": redact_text(item["title"]),
                 "score": item["score"],
                 "modified": item["modified"],
             }
         )
-        if len(results) >= target_limit:
+        if len(results) >= limit:
             break
     return results
 
@@ -990,13 +928,17 @@ def _note_index(notes: list[Path]) -> dict[str, list[Path]]:
     return index
 
 
-def _safe_vault_path(path: Path) -> Path | None:
+def _safe_vault_path(path: Path, *, vault: Path | None = None) -> Path | None:
     try:
         resolved = path.expanduser().resolve()
-        resolved.relative_to(vault_path().resolve())
-    except (OSError, ValueError):
+        resolved.relative_to(vault if vault is not None else vault_path().resolve())
+    except (OSError, RuntimeError, ValueError):
         return None
     return resolved
+
+
+def _live_visible_note(path: Path, vault: Path) -> bool:
+    return _safe_vault_path(path, vault=vault) == path and path.is_file()
 
 
 def _resolve_note_reference(
@@ -1029,14 +971,18 @@ def _resolve_note_reference(
         if safe is not None and safe.is_file() and safe.suffix.lower() == ".md":
             return safe
 
+    unique = _alias_matches(clean, index)
+    if len(unique) > 1:
+        raise AmbiguousNoteReference(reference, unique)
+    return unique[0] if unique else None
+
+
+def _alias_matches(clean: str, index: dict[str, list[Path]]) -> list[Path]:
     key = clean.replace("\\", "/").strip("/").casefold()
     matches = list(index.get(key, []))
     if not key.endswith(".md"):
         matches.extend(index.get(f"{key}.md", []))
-    unique = list(dict.fromkeys(matches))
-    if len(unique) > 1:
-        raise AmbiguousNoteReference(reference, unique)
-    return unique[0] if unique else None
+    return list(dict.fromkeys(matches))
 
 
 def _clean_note_reference(reference: str) -> str:
@@ -1113,50 +1059,39 @@ def resolve_note_reference(reference: str) -> Path:
     clean = _clean_note_reference(reference)
     if not clean:
         raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
-    vault = vault_path()
     config = load_config()
+    vault = Path(config["vault_path"])
     direct = _resolve_direct_vault_note(clean)
-    if direct is not None:
-        relative = direct.relative_to(vault.resolve()).as_posix()
-        if _relative_in_search_scope(relative, config):
-            return direct
+    if direct is not None and _relative_in_search_scope(direct.relative_to(vault).as_posix(), config):
+        return direct
 
-    notes = list(iter_notes())
+    entries = dict(_iter_note_entries(vault, config))
     if search_cache_enabled():
         try:
-            db_path, _ = _sync_search_index(vault, notes)
-            rel_matches = search_index.lookup_reference_candidates(db_path, clean)
-            candidates = [vault / rel for rel in rel_matches if (vault / rel).is_file()]
-            unique = list(dict.fromkeys(candidates))
-            if len(unique) > 1:
-                raise AmbiguousNoteReference(reference, unique)
-            if len(unique) == 1:
-                return unique[0]
-            raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
-        except (sqlite3.Error, OSError):
+            db_path, _ = _sync_search_index(vault, entries, path_stats=entries)
+            relatives = search_index.lookup_reference_candidates(db_path, clean, vault=vault)
+        except OSError:
             pass
+        else:
+            candidates = [
+                path for rel in relatives
+                if _relative_in_search_scope(rel, config)
+                and (path := vault / rel) in entries
+                and _live_visible_note(path, vault)
+            ]
+            if len(candidates) > 1:
+                raise AmbiguousNoteReference(reference, candidates)
+            if candidates:
+                return candidates[0]
+            raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
 
-    path = _resolve_note_reference(
-        reference,
-        source_path=None,
-        notes=notes,
-        index=_note_index(notes),
-    )
-    if path is None:
+    index = _note_index([path for path in entries if _live_visible_note(path, vault)])
+    candidates = _alias_matches(clean, index)
+    if len(candidates) > 1:
+        raise AmbiguousNoteReference(reference, candidates)
+    if not candidates:
         raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
-    return path
-
-
-def _note_summary(path: Path, excerpt_limit: int = 700) -> dict[str, Any]:
-    metadata, body = read_note(path)
-    return {
-        "path": str(path.relative_to(vault_path())),
-        "title": note_title(path, metadata),
-        "type": redact_value(metadata.get("type", "")),
-        "project": redact_value(metadata.get("project", "")),
-        "updated": redact_value(metadata.get("updated", "")),
-        "excerpt": clean_excerpt(body, excerpt_limit),
-    }
+    return candidates[0]
 
 
 def read_note_reference(reference: str, max_chars: int = 20000) -> dict[str, Any]:
@@ -1175,6 +1110,32 @@ def read_note_reference(reference: str, max_chars: int = 20000) -> dict[str, Any
     }
 
 
+def _resolve_graph_reference(
+    reference: str, source_parent: str, vault: Path, graph: dict[str, dict[str, Any]],
+    aliases: dict[str, list[Path]],
+) -> str | None:
+    """Resolve direct paths and aliases using only the current visible graph."""
+    clean = _clean_note_reference(reference)
+    if not clean:
+        return None
+    raw = os.path.expanduser(clean)
+    if posixpath.isabs(raw):
+        vault_prefix = str(vault) + "/"
+        direct = [raw[len(vault_prefix):]] if raw.startswith(vault_prefix) else []
+    else:
+        direct = [posixpath.join(source_parent, raw), raw] if source_parent else [raw]
+    direct.extend(f"{p}.md" if not posixpath.splitext(p)[1] else
+                  posixpath.splitext(p)[0] + ".md" for p in list(direct) if not p.lower().endswith(".md"))
+    for path in direct:
+        normalized = posixpath.normpath(path)
+        if normalized in graph:
+            return normalized
+    matches = _alias_matches(clean, aliases)
+    if len(matches) > 1:
+        raise AmbiguousNoteReference(reference, matches)
+    return matches[0].relative_to(vault).as_posix() if matches else None
+
+
 def note_neighbors(
     reference: str,
     *,
@@ -1182,211 +1143,143 @@ def note_neighbors(
     include_backlinks: bool = True,
 ) -> dict[str, Any]:
     """返回一篇笔记的出链、反向链接和未解析链接。"""
-    vault = vault_path().resolve()
-    notes = list(iter_notes())
-    visible_paths = {p.resolve() for p in notes}
+    config = load_config()
+    vault = Path(config["vault_path"])
+    entries = dict(_iter_note_entries(vault, config))
     maximum = max(1, min(int(limit), 50))
-
+    graph = None
+    db_path = None
     if search_cache_enabled():
         try:
-            db_path, _ = _sync_search_index(vault, notes)
-            graph = search_index.load_link_graph_rows(db_path)
-            visible_index = _note_index_from_graph(vault, graph)
-            source = _resolve_note_reference(reference, source_path=None, notes=notes, index=visible_index)
-            if source is None:
-                all_notes = list(iter_all_notes())
-                all_index = _note_index(all_notes)
-                found_any = _resolve_note_reference(reference, source_path=None, notes=notes, index=all_index)
-                if found_any is not None:
-                    raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
-                raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
-            source = source.resolve()
-            if source not in visible_paths:
-                raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
-
-            source_rel = source.relative_to(vault).as_posix()
-            source_info = graph.get(source_rel)
-            if source_info is None:
-                source_targets = wikilink_targets(read_note(source)[1])
-                source_summary = _note_summary(source)
-            else:
-                source_targets = list(source_info.get("wikilinks") or [])
-                source_summary = _summary_from_graph(source_rel, source_info)
-
-            all_index_cache: dict[str, list[Path]] | None = None
-
-            def resolve_out_of_scope(target: str, src: Path) -> Path | None:
-                nonlocal all_index_cache
-                direct = _resolve_direct_vault_note(target, source_path=src)
-                if direct is not None and ".obsidian" not in direct.relative_to(vault).parts:
-                    return direct
-                if all_index_cache is None:
-                    all_index_cache = _note_index(list(iter_all_notes()))
-                return _resolve_note_reference(target, source_path=src, notes=notes, index=all_index_cache)
-
-            links: list[dict[str, Any]] = []
-            unresolved: list[str] = []
-            ambiguous: list[dict[str, Any]] = []
-            out_of_scope: list[dict[str, str]] = []
-            seen_paths: set[Path] = set()
-            for target in source_targets:
-                try:
-                    resolved = _resolve_note_reference(
-                        target, source_path=source, notes=notes, index=visible_index,
-                    )
-                    if resolved is None:
-                        resolved = resolve_out_of_scope(target, source)
-                except AmbiguousNoteReference as exc:
-                    ambiguous.append(
-                        {
-                            "target": target,
-                            "candidates": [str(path.relative_to(vault)) for path in exc.candidates],
-                        }
-                    )
-                    continue
-                if resolved is None:
-                    unresolved.append(target)
-                elif resolved.resolve() not in visible_paths:
-                    rel_oos = resolved.resolve().relative_to(vault).as_posix()
-                    out_of_scope.append(
-                        {
-                            "path": rel_oos,
-                            "title": note_title(resolved, read_note(resolved)[0]),
-                        }
-                    )
-                elif resolved.resolve() != source and resolved.resolve() not in seen_paths:
-                    resolved_res = resolved.resolve()
-                    seen_paths.add(resolved_res)
-                    rel_res = resolved_res.relative_to(vault).as_posix()
-                    info_res = graph.get(rel_res)
-                    links.append(_summary_from_graph(rel_res, info_res) if info_res else _note_summary(resolved_res))
-
-            backlinks: list[dict[str, Any]] = []
-            if include_backlinks:
-                for cand_rel, cand_info in graph.items():
-                    cand_path = (vault / cand_rel).resolve()
-                    if cand_path == source:
-                        continue
-                    for target in cand_info.get("wikilinks") or []:
-                        try:
-                            resolved = _resolve_note_reference(
-                                target, source_path=cand_path, notes=notes, index=visible_index,
-                            )
-                        except AmbiguousNoteReference as exc:
-                            ambiguous.append(
-                                {
-                                    "source": cand_rel,
-                                    "target": target,
-                                    "candidates": [str(path.relative_to(vault)) for path in exc.candidates],
-                                }
-                            )
-                            continue
-                        if resolved is not None and resolved.resolve() == source:
-                            backlinks.append(_summary_from_graph(cand_rel, cand_info))
-                            break
-
-            return {
-                "source": source_summary,
-                "links": links[:maximum],
-                "backlinks": backlinks[:maximum],
-                "unresolved_links": unresolved[:maximum],
-                "ambiguous_links": ambiguous[:maximum],
-                "out_of_scope_links": out_of_scope[:maximum],
-                "counts": {
-                    "links": len(links),
-                    "backlinks": len(backlinks),
-                    "unresolved_links": len(unresolved),
-                    "ambiguous_links": len(ambiguous),
-                    "out_of_scope_links": len(out_of_scope),
-                },
+            db_path, _ = _sync_search_index(vault, entries, path_stats=entries)
+            graph = {
+                rel: info for rel, info in search_index.load_link_graph_rows(db_path, vault=vault, summaries=False).items()
+                if vault / rel in entries
             }
-        except (sqlite3.Error, OSError):
-            pass
-
-    all_notes = list(iter_all_notes())
-    index = _note_index(all_notes)
-    source = _resolve_note_reference(
-        reference,
-        source_path=None,
-        notes=notes,
-        index=index,
-    )
-    if source is None:
-        raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
-    if source not in set(notes):
-        raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
-    _, body = read_note(source)
-
-    links = []
-    unresolved = []
-    ambiguous = []
-    out_of_scope = []
-    seen_paths = set()
-    for target in wikilink_targets(body):
-        try:
-            resolved = _resolve_note_reference(
-                target,
-                source_path=source,
-                notes=notes,
-                index=index,
-            )
-        except AmbiguousNoteReference as exc:
-            ambiguous.append(
-                {
-                    "target": target,
-                    "candidates": [str(path.relative_to(vault_path())) for path in exc.candidates],
-                }
-            )
-            continue
-        if resolved is None:
-            unresolved.append(target)
-        elif resolved not in set(notes):
-            out_of_scope.append(
-                {
-                    "path": str(resolved.relative_to(vault_path())),
-                    "title": note_title(resolved, read_note(resolved)[0]),
-                }
-            )
-        elif resolved != source and resolved not in seen_paths:
-            seen_paths.add(resolved)
-            links.append(_note_summary(resolved))
-
-    backlinks = []
-    if include_backlinks:
-        for candidate in notes:
-            if candidate == source:
+        except (OSError, ValueError):
+            db_path = None
+    if graph is None:
+        graph = {}
+        for path in entries:
+            if not _live_visible_note(path, vault):
                 continue
-            _, candidate_body = read_note(candidate)
-            for target in wikilink_targets(candidate_body):
+            try:
+                metadata, body = read_note(path)
+            except OSError:
+                continue
+            graph[path.relative_to(vault).as_posix()] = {
+                "title": note_title(path, metadata), "metadata": metadata,
+                "excerpt": clean_excerpt(body, SEARCH_EXCERPT_CHARS), "wikilinks": wikilink_targets(body),
+            }
+    visible_index = _note_index_from_graph(vault, graph)
+    outside_index = None
+
+    def resolve_outside_scope(target: str, src: Path | None = None) -> Path | None:
+        nonlocal outside_index
+        direct = _resolve_direct_vault_note(target, source_path=src)
+        if direct is not None and not {".git", ".obsidian"}.intersection(direct.relative_to(vault).parts):
+            return direct
+        if outside_index is None:
+            outside_index = _note_index([
+                path for path, _ in _walk_markdown_roots(vault, [vault], [], []) if path not in entries
+            ])
+        matches = _alias_matches(_clean_note_reference(target), outside_index)
+        if len(matches) > 1:
+            raise AmbiguousNoteReference(target, matches)
+        return matches[0] if matches else None
+
+    source_rel = _resolve_graph_reference(reference, "", vault, graph, visible_index)
+    if source_rel is None:
+        if resolve_outside_scope(reference) is not None:
+            raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
+        raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
+    source = vault / source_rel
+    if not _live_visible_note(source, vault):
+        raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
+
+    link_paths: dict[str, None] = {}
+    unresolved: list[str] = []
+    ambiguous: list[dict[str, Any]] = []
+    out_of_scope: list[dict[str, str]] = []
+    for target in graph[source_rel]["wikilinks"]:
+        try:
+            rel = _resolve_graph_reference(target, posixpath.dirname(source_rel), vault, graph, visible_index)
+            if rel is not None:
+                if rel != source_rel:
+                    link_paths[rel] = None
+                continue
+            outside = resolve_outside_scope(target, source)
+        except AmbiguousNoteReference as exc:
+            ambiguous.append({
+                "target": target, "candidates": [path.relative_to(vault).as_posix() for path in exc.candidates],
+            })
+            continue
+        if outside is None:
+            unresolved.append(target)
+        elif _live_visible_note(outside, vault):
+            out_of_scope.append({
+                "path": outside.relative_to(vault).as_posix(), "title": note_title(outside, read_note(outside)[0]),
+            })
+
+    backlinks: list[str] = []
+    if include_backlinks:
+        for rel, info in graph.items():
+            if rel == source_rel:
+                continue
+            directory = posixpath.dirname(rel)
+            for target in info["wikilinks"]:
                 try:
-                    resolved = _resolve_note_reference(
-                        target,
-                        source_path=candidate,
-                        notes=notes,
-                        index=index,
-                    )
+                    resolved = _resolve_graph_reference(target, directory, vault, graph, visible_index)
                 except AmbiguousNoteReference as exc:
-                    ambiguous.append(
-                        {
-                            "source": str(candidate.relative_to(vault_path())),
-                            "target": target,
-                            "candidates": [str(path.relative_to(vault_path())) for path in exc.candidates],
-                        }
-                    )
+                    ambiguous.append({
+                        "source": rel, "target": target,
+                        "candidates": [path.relative_to(vault).as_posix() for path in exc.candidates],
+                    })
                     continue
-                if resolved == source:
-                    backlinks.append(_note_summary(candidate))
+                if resolved == source_rel:
+                    backlinks.append(rel)
                     break
 
+    def live_sample(relatives: Iterable[str]) -> list[str]:
+        rows = []
+        for rel in relatives:
+            if _live_visible_note(vault / rel, vault):
+                rows.append(rel)
+                if len(rows) == maximum:
+                    break
+        return rows
+
+    link_sample = live_sample(link_paths)
+    backlink_sample = live_sample(backlinks)
+    sample = list(dict.fromkeys([source_rel, *link_sample, *backlink_sample]))
+    details = graph
+    if db_path is not None:
+        try:
+            details = search_index.load_note_summaries(db_path, sample, vault=vault)
+        except (OSError, ValueError):
+            details = {}
+
+    def summarize(rel: str) -> dict[str, Any]:
+        if rel in details:
+            return _summary_from_graph(rel, details[rel])
+        path = vault / rel
+        if not _live_visible_note(path, vault):
+            raise FileNotFoundError(path)
+        metadata, body = read_note(path)
+        return _summary_from_graph(rel, {
+            "title": note_title(path, metadata), "metadata": metadata,
+            "excerpt": clean_excerpt(body, SEARCH_EXCERPT_CHARS),
+        })
+
     return {
-        "source": _note_summary(source),
-        "links": links[:maximum],
-        "backlinks": backlinks[:maximum],
+        "source": summarize(source_rel),
+        "links": [summarize(rel) for rel in link_sample],
+        "backlinks": [summarize(rel) for rel in backlink_sample],
         "unresolved_links": unresolved[:maximum],
         "ambiguous_links": ambiguous[:maximum],
         "out_of_scope_links": out_of_scope[:maximum],
         "counts": {
-            "links": len(links),
+            "links": len(link_paths),
             "backlinks": len(backlinks),
             "unresolved_links": len(unresolved),
             "ambiguous_links": len(ambiguous),
@@ -1428,8 +1321,8 @@ def health_report(sample_limit: int = 20, *, quick: bool = False) -> dict[str, A
         if search_cache_enabled() and vault.is_dir():
             try:
                 db_path, _ = _sync_search_index(vault, notes)
-                graph = search_index.load_link_graph_rows(db_path)
-            except (sqlite3.Error, OSError):
+                graph = search_index.load_link_graph_rows(db_path, vault=vault)
+            except (sqlite3.Error, OSError, ValueError):
                 graph = {}
         for path in notes:
             relative = path.relative_to(vault).as_posix()
