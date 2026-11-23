@@ -37,7 +37,7 @@ def runtime_environment() -> dict[str, str]:
     environment.setdefault("AKB_DISTILLER_STATE_DIR", str(state))
     state = Path(environment["AKB_DISTILLER_STATE_DIR"]).expanduser().absolute()
     environment.setdefault("AKB_STATE_DB", str(state / "state.sqlite3"))
-    environment.setdefault("AKB_SEARCH_INDEX", str(state / "search-index.json"))
+    environment.setdefault("AKB_SEARCH_INDEX", str(state / "search-index.sqlite3"))
     environment.setdefault("AKB_SYNC_STATE_DIR", str(state / "memory-sync"))
     environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     return environment

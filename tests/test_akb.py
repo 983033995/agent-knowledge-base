@@ -409,7 +409,7 @@ class KnowledgeBaseTests(unittest.TestCase):
 
             self.assertEqual(distiller.worker(), 0)
             self.assertEqual(len(requests), 1)
-            self.assertEqual(requests[0]["model"], "gemini-3.8-flash-high")
+            self.assertEqual(requests[0]["model"], "gpt-6-luna")
             prompt_text = json.dumps(requests[0], ensure_ascii=False)
             self.assertNotIn("sk-test-secret-1234567890", prompt_text)
 
@@ -420,7 +420,7 @@ class KnowledgeBaseTests(unittest.TestCase):
             decisions = [path for path in all_notes if akb.read_note(path)[0].get("type") == "distilled-decision"]
             self.assertEqual(len(knowledge), 1)
             self.assertEqual(len(decisions), 1)
-            self.assertIn("gemini-3.8-flash-high", knowledge[0].read_text(encoding="utf-8"))
+            self.assertIn("gpt-6-luna", knowledge[0].read_text(encoding="utf-8"))
             patterns = list((Path(self.temp_dir.name) / akb.patterns_directory()).glob("*.md"))
             self.assertEqual(len(patterns), 1)
             self.assertEqual(akb.read_note(patterns[0])[0]["type"], "distilled-pattern")
@@ -446,7 +446,7 @@ class KnowledgeBaseTests(unittest.TestCase):
                 },
             )
             self.assertTrue(result["queued"])
-            self.assertEqual(result["distiller_model"], "gemini-3.8-flash-high")
+            self.assertEqual(result["distiller_model"], "gpt-6-luna")
             self.assertEqual(len(list((Path(self.temp_dir.name) / akb.session_directory()).glob("*.md"))), 1)
             self.assertEqual(len(list((Path(self.temp_dir.name) / akb.knowledge_directory()).glob("*.md"))), 0)
         finally:
@@ -705,6 +705,85 @@ class KnowledgeBaseTests(unittest.TestCase):
             self.assertEqual(merged["attempts"], 3)
             self.assertEqual(merged["queued_at"], "2020-01-01T00:00:00")
             self.assertGreaterEqual(float(merged["not_before"]), 9_999_999_999)
+        finally:
+            self.restore_env(old)
+
+    def test_http_429_retries_with_retry_after_and_redacts_error_detail(self) -> None:
+        from email.message import Message
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        state_dir = Path(self.temp_dir.name) / "429-state"
+        old = self.set_distiller_env(
+            AKB_DISTILLER_STATE_DIR=str(state_dir),
+            AKB_DISTILLER_AUTOSTART="0",
+            AKB_DISTILLER_MAX_ATTEMPTS="2",
+        )
+        try:
+            intake = akb.create_capture_intake(
+                source="antigravity", title="429限流", project="demo", raw_context="限流重试测试",
+            )
+            distiller.enqueue(intake)
+            job_key, _ = self.queue_job()
+            headers = Message()
+            headers["Retry-After"] = "45"
+            body = BytesIO(json.dumps({"error": {"code": "rate_limit", "message": "key=sk-secret-value-12345678901234"}}).encode())
+            err = HTTPError("http://127.0.0.1:8317/v1/chat/completions", 429, "Too Many Requests", headers, body)
+            try:
+                with patch.object(distiller, "auth_token", return_value="test"), patch.object(distiller, "urlopen", side_effect=err):
+                    self.assertFalse(distiller.process_entry(job_key, distiller.load_settings()))
+            finally:
+                err.close()
+            _, pending = self.queue_job()
+            self.assertEqual(pending["attempts"], 1)
+            self.assertIn("HTTP 429", pending["last_error"])
+            self.assertIn("rate_limit", pending["last_error"])
+            self.assertNotIn("sk-secret-value-12345678901234", pending["last_error"])
+            self.assertGreater(float(pending["not_before"]), 0)
+            self.assertTrue(distiller.is_transient_error(distiller.DistillerError("CLIProxyAPI 返回 HTTP 429")))
+        finally:
+            self.restore_env(old)
+
+    def test_distilling_metadata_write_failure_backs_off_and_quarantines(self) -> None:
+        state_dir = Path(self.temp_dir.name) / "mark-fail-state"
+        old = self.set_distiller_env(
+            AKB_DISTILLER_STATE_DIR=str(state_dir),
+            AKB_DISTILLER_AUTOSTART="0",
+            AKB_DISTILLER_MAX_ATTEMPTS="2",
+        )
+        try:
+            intake = akb.create_capture_intake(
+                source="codex", title="状态写失败", project="demo", raw_context="防死循环测试",
+            )
+            distiller.enqueue(intake)
+            job_key, _ = self.queue_job()
+            with patch.object(distiller, "_write_note_metadata_unlocked", side_effect=OSError("disk error")):
+                self.assertFalse(distiller.process_entry(job_key, distiller.load_settings()))
+                _, pending = self.queue_job()
+                self.assertEqual(pending["attempts"], 1)
+                self.assertGreater(float(pending["not_before"]), 0)
+                self.assertTrue(distiller.process_entry(job_key, distiller.load_settings()))
+            status = distiller.collect_status()
+            self.assertEqual(status["queue"], 0)
+            self.assertEqual(status["failed"], 1)
+        finally:
+            self.restore_env(old)
+
+    def test_distiller_log_rotates_over_limit(self) -> None:
+        state_dir = Path(self.temp_dir.name) / "rotate-state"
+        old = self.set_distiller_env(
+            AKB_DISTILLER_STATE_DIR=str(state_dir),
+            AKB_DISTILLER_LOG_MAX_BYTES="1024",
+            AKB_DISTILLER_AUTOSTART="0",
+        )
+        try:
+            settings = distiller.load_settings()
+            for idx in range(25):
+                distiller.log_line(settings, f"log-line-{idx}-" + ("x" * 100))
+            log_path = state_dir / "distiller.log"
+            self.assertTrue(log_path.exists())
+            self.assertTrue((state_dir / "distiller.log.1").exists())
+            self.assertLess(log_path.stat().st_size, 2048)
         finally:
             self.restore_env(old)
 

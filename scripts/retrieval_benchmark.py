@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import akb
+import search_index
 
 
 TOPICS: tuple[dict[str, Any], ...] = (
@@ -332,7 +333,7 @@ def _query_results(case: dict[str, Any]) -> list[dict[str, Any]]:
 
 def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str, Any]:
     cases = [case for case in benchmark_cases() if split == "all" or case["split"] == split]
-    cjk_patch = None if cjk_fragments else patch.object(akb, "_ordered_cjk_fragment_hits", return_value=0)
+    cjk_patch = None if cjk_fragments else patch.object(search_index, "_DISABLE_CJK_FRAGMENTS", True)
     with isolated_corpus() as paths:
         if cjk_patch is not None:
             cjk_patch.start()

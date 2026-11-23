@@ -15,12 +15,18 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
+
+try:
+    import search_index
+except ImportError:  # pragma: no cover
+    from scripts import search_index  # type: ignore[no-redef]
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -376,46 +382,122 @@ def note_title(path: Path, metadata: dict[str, Any]) -> str:
     return redact_text(str(metadata.get("title") or path.stem.replace("-", " ")))
 
 
-def iter_notes(*, readonly: bool = False) -> Iterable[Path]:
+def _minimal_directory_roots(vault: Path, directories: Iterable[str]) -> list[Path]:
+    normalized: list[str] = []
+    for raw in directories:
+        item = str(raw).replace("\\", "/").strip("/")
+        if not item:
+            continue
+        if item == ".":
+            return [vault]
+        normalized.append(item)
+    unique = sorted(set(normalized), key=lambda s: (len(s), s))
+    kept: list[str] = []
+    for item in unique:
+        if any(item == parent or item.startswith(parent + "/") for parent in kept):
+            continue
+        kept.append(item)
+    roots: list[Path] = []
+    for item in kept:
+        safe = _safe_vault_path(vault / item)
+        if safe is not None:
+            roots.append(safe)
+    return roots
+
+
+def _walk_markdown_roots(
+    vault: Path,
+    roots: Iterable[Path],
+    excluded: list[str],
+    included: list[str],
+) -> Iterable[Path]:
+    seen: set[Path] = set()
+    vault_resolved = vault.resolve()
+    for root in roots:
+        if not root.exists():
+            continue
+        if root.is_file():
+            if root.suffix.lower() == ".md" and root.name.lower() != "readme.md":
+                rel = root.resolve().relative_to(vault_resolved).as_posix()
+                if not _matches_directory_rule(rel, excluded) and (
+                    not included or _matches_directory_rule(rel, included)
+                ):
+                    if root not in seen:
+                        seen.add(root)
+                        yield root
+            continue
+        for dirpath, dirs, files in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            try:
+                rel_dir = current.resolve().relative_to(vault_resolved).as_posix()
+            except ValueError:
+                dirs[:] = []
+                continue
+            if rel_dir == ".":
+                rel_dir = ""
+            kept_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d in {".git", ".obsidian"} or (current / d).is_symlink():
+                    continue
+                child_rel = f"{rel_dir}/{d}".lstrip("/")
+                if _matches_directory_rule(child_rel, excluded):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+            for name in sorted(files):
+                if not name.lower().endswith(".md") or name.lower() == "readme.md":
+                    continue
+                candidate = current / name
+                if candidate.is_symlink():
+                    continue
+                rel = f"{rel_dir}/{name}".lstrip("/")
+                if included and not _matches_directory_rule(rel, included):
+                    continue
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
+
+
+def iter_notes(*, readonly: bool = False, directories: Iterable[str] | None = None) -> Iterable[Path]:
     vault = vault_path() if readonly else ensure_vault()
+    if not vault.is_dir():
+        return
     config = load_config()
+    dir_filter = [str(item) for item in directories if str(item).strip()] if directories else None
     if config.get("search_all_markdown"):
         excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
         included = [str(item).strip() for item in config.get("search_include_directories", []) if str(item).strip()]
-        for path in vault.rglob("*.md"):
-            if path.name.lower() == "readme.md":
-                continue
-            relative = path.relative_to(vault).as_posix()
-            if _matches_directory_rule(relative, excluded):
-                continue
-            if included and not _matches_directory_rule(relative, included):
-                continue
-            yield path
+        roots = _minimal_directory_roots(vault, dir_filter) if dir_filter else [vault]
+        for path in _walk_markdown_roots(vault, roots, excluded, included):
+            if not dir_filter or _note_in_directories(path.relative_to(vault).as_posix(), dir_filter):
+                yield path
         return
-    directories = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
-    seen: set[Path] = set()
-    for directory in directories:
-        root = vault / directory
-        if not root.exists():
-            continue
-        for path in root.rglob("*.md"):
-            if path.name.lower() == "readme.md":
-                continue
-            if path in seen:
-                continue
-            seen.add(path)
+    configured = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
+    roots = _minimal_directory_roots(vault, configured)
+    for path in _walk_markdown_roots(vault, roots, [".git", ".obsidian"], []):
+        if not dir_filter or _note_in_directories(path.relative_to(vault).as_posix(), dir_filter):
             yield path
+
+
+def _relative_in_search_scope(relative: str, config: dict[str, Any]) -> bool:
+    if Path(relative).name.lower() == "readme.md":
+        return False
+    if config.get("search_all_markdown"):
+        excluded = [str(item).strip() for item in config.get("search_exclude_directories", []) if str(item).strip()]
+        included = [str(item).strip() for item in config.get("search_include_directories", []) if str(item).strip()]
+        if _matches_directory_rule(relative, excluded):
+            return False
+        if included and not _matches_directory_rule(relative, included):
+            return False
+        return True
+    configured = config.get("search_directories") or config.get("managed_directories") or NOTE_DIRS
+    return _matches_directory_rule(relative, [str(item) for item in configured if str(item).strip()])
 
 
 def iter_all_notes() -> Iterable[Path]:
     """Iterate all Vault Markdown for link validation, independent of search scope."""
     vault = ensure_vault()
-    for path in vault.rglob("*.md"):
-        if path.name.lower() == "readme.md":
-            continue
-        if ".obsidian" in path.relative_to(vault).parts:
-            continue
-        yield path
+    yield from _walk_markdown_roots(vault, [vault], [".git", ".obsidian"], [])
 
 
 def _matches_directory_rule(relative: str, rules: Iterable[str]) -> bool:
@@ -463,8 +545,8 @@ def _ordered_cjk_fragment_hits(query_token: str, haystack: str) -> int:
     return hits
 
 
-SEARCH_INDEX_NAME = "search-index.json"
-SEARCH_EXCERPT_CHARS = 1200
+SEARCH_INDEX_NAME = "search-index.sqlite3"
+SEARCH_EXCERPT_CHARS = search_index.SEARCH_EXCERPT_CHARS
 _SEARCH_INDEX_MEM: dict[str, Any] | None = None
 _SEARCH_INDEX_MEM_KEY: tuple[str, str] | None = None
 
@@ -493,112 +575,33 @@ def _stat_note(path: Path) -> tuple[int, int, float]:
         return 0, 0, 0.0
 
 
-def _empty_search_index(vault: Path) -> dict[str, Any]:
-    return {"version": 2, "vault": str(vault), "generated_at": iso_now(), "notes": {}}
-
-
-def _load_search_index(vault: Path) -> dict[str, Any]:
+def _sync_search_index(
+    vault: Path,
+    paths: list[Path],
+    *,
+    scoped_directories: Iterable[str] | None = None,
+) -> tuple[Path, bool]:
     global _SEARCH_INDEX_MEM, _SEARCH_INDEX_MEM_KEY
-    index_file = search_index_path()
-    cache_key = (str(vault), str(index_file))
-    if _SEARCH_INDEX_MEM is not None and _SEARCH_INDEX_MEM_KEY == cache_key:
-        if str(_SEARCH_INDEX_MEM.get("vault") or "") == str(vault):
-            return _SEARCH_INDEX_MEM
-    payload = _empty_search_index(vault)
-    try:
-        raw = json.loads(index_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        raw = None
-    if isinstance(raw, dict) and raw.get("version") == 2 and str(raw.get("vault") or "") == str(vault) and isinstance(raw.get("notes"), dict):
-        payload = raw
-    _SEARCH_INDEX_MEM = payload
-    _SEARCH_INDEX_MEM_KEY = cache_key
-    return payload
-
-
-def _persistable_search_notes(notes: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"mtime_ns", "size", "title", "project", "tags", "haystack", "excerpt", "metadata"}
-    persistable: dict[str, Any] = {}
-    for key, value in notes.items():
-        if not isinstance(value, dict):
-            continue
-        persistable[str(key)] = {field: value[field] for field in allowed if field in value}
-    return persistable
-
-
-def _save_search_index(index: dict[str, Any]) -> None:
-    global _SEARCH_INDEX_MEM, _SEARCH_INDEX_MEM_KEY
-    payload = {
-        "version": 2,
-        "vault": str(index.get("vault") or ""),
-        "generated_at": iso_now(),
-        "notes": _persistable_search_notes(index.get("notes") if isinstance(index.get("notes"), dict) else {}),
-    }
-    index["generated_at"] = payload["generated_at"]
-    _SEARCH_INDEX_MEM = index
-    _SEARCH_INDEX_MEM_KEY = (payload["vault"], str(search_index_path()))
-    try:
-        atomic_write_text(
-            search_index_path(),
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
-        )
-    except OSError:
-        pass
-
-
-def _cached_note_record(path: Path, relative: str, index: dict[str, Any]) -> dict[str, Any]:
-    mtime_ns, size, modified = _stat_note(path)
-    notes = index.setdefault("notes", {})
-    cached = notes.get(relative)
-    if (
-        isinstance(cached, dict)
-        and int(cached.get("mtime_ns") or 0) == mtime_ns
-        and int(cached.get("size") or 0) == size
-        and "haystack" in cached
-    ):
-        sanitized = redact_value(cached)
-        changed = sanitized != cached
-        if changed:
-            cached = sanitized
-            notes[relative] = cached
-        metadata = cached.get("metadata") if isinstance(cached.get("metadata"), dict) else {}
-        return {
-            "path": path,
-            "relative": relative,
-            "mtime_ns": mtime_ns,
-            "size": size,
-            "modified": modified,
-            "title": str(cached.get("title") or note_title(path, metadata)),
-            "project": str(cached.get("project") or ""),
-            "tags": str(cached.get("tags") or ""),
-            "haystack": str(cached.get("haystack") or ""),
-            "excerpt": str(cached.get("excerpt") or ""),
-            "metadata": metadata,
-            "cache_hit": not changed,
-        }
-
-    metadata, body = read_note(path)
-    metadata = redact_value(metadata)
-    body = redact_text(body)
-    title = note_title(path, metadata)
-    persisted = {
-        "mtime_ns": mtime_ns,
-        "size": size,
-        "title": title,
-        "project": str(metadata.get("project") or ""),
-        "tags": str(metadata.get("tags") or ""),
-        "haystack": note_text(path, metadata, body),
-        "excerpt": clean_excerpt(body, SEARCH_EXCERPT_CHARS),
-        "metadata": redact_value(metadata) if isinstance(metadata, dict) else {},
-    }
-    notes[relative] = persisted
-    return {
-        "path": path,
-        "relative": relative,
-        "modified": modified,
-        "cache_hit": False,
-        **persisted,
-    }
+    base_path = search_index_path()
+    scoped = [str(d) for d in scoped_directories if str(d).strip()] if scoped_directories else None
+    db_path, fts5 = search_index.sync_index(
+        vault=vault,
+        base_index_path=base_path,
+        paths=paths,
+        read_note_fn=read_note,
+        redact_value_fn=redact_value,
+        redact_text_fn=redact_text,
+        note_title_fn=note_title,
+        note_text_fn=note_text,
+        clean_excerpt_fn=clean_excerpt,
+        wikilink_targets_fn=wikilink_targets,
+        atomic_write_fn=atomic_write_text,
+        now_iso=iso_now(),
+        scoped_directories=scoped,
+    )
+    _SEARCH_INDEX_MEM = {"vault": str(vault), "db_path": str(db_path), "fts5": fts5}
+    _SEARCH_INDEX_MEM_KEY = (str(vault), str(base_path))
+    return db_path, fts5
 
 
 def _note_in_directories(relative: str, directories: Iterable[str] | None) -> bool:
@@ -609,6 +612,55 @@ def _note_in_directories(relative: str, directories: Iterable[str] | None) -> bo
         for directory in directories
         if str(directory).strip()
     )
+
+
+def _note_matches_filters(
+    metadata: dict[str, Any],
+    *,
+    project: str,
+    project_lower: str,
+    resolved_project_path: str | None,
+    memory_type: str,
+    include_inactive: bool,
+    include_sessions: bool,
+) -> bool:
+    if not include_inactive and str(metadata.get("status") or "active") in {
+        "superseded", "revoked", "conflict", "ignored", "pending"
+    }:
+        return False
+    raw_types = {
+        str(metadata.get(key) or "").casefold()
+        for key in ("memory_type", "type")
+        if metadata.get(key)
+    }
+    resolved_type = str(metadata.get("memory_type") or metadata.get("type") or "").casefold()
+    validation_types = {"validation", "test-fixture"}
+    fixture_type = raw_types & validation_types
+    requested_type = memory_type.casefold()
+    if fixture_type and requested_type not in validation_types:
+        return False
+    if not include_sessions and str(metadata.get("type") or "") == "session-evidence":
+        return False
+    if memory_type and requested_type != resolved_type and requested_type not in fixture_type:
+        return False
+    note_project = str(metadata.get("project") or "").strip()
+    note_project_path = str(metadata.get("project_path") or metadata.get("project_key") or "").strip()
+    if project_lower:
+        project_scoped = metadata.get("scope") == "project" or bool(note_project or note_project_path)
+        if project_scoped:
+            if resolved_project_path is not None:
+                if not note_project_path:
+                    return False
+                try:
+                    if str(Path(note_project_path).expanduser().resolve()) != resolved_project_path:
+                        return False
+                except OSError:
+                    return False
+            else:
+                display_name = note_project or (Path(note_project_path).name if note_project_path else "")
+                if not display_name or display_name.casefold() != project_lower:
+                    return False
+    return True
 
 
 def _current_distilled_output(
@@ -683,70 +735,135 @@ def search_notes(
     include_inactive: bool = False,
     include_sessions: bool = False,
 ) -> list[dict[str, Any]]:
-    query_tokens = tokenize(query)
+    parsed_query = search_index.parse_query(query)
     project_lower = project.lower().strip()
+    resolved_project_path: str | None = None
+    if project.strip() and Path(project.strip()).is_absolute():
+        try:
+            resolved_project_path = str(Path(project.strip()).expanduser().resolve())
+        except OSError:
+            resolved_project_path = project.strip()
+
     vault = vault_path()
     config = load_config()
-    knowledge_prefix = configured_directory_from(config, "knowledge_directory").rstrip("/") + "/"
-    patterns_prefix = configured_directory_from(config, "patterns_directory").rstrip("/") + "/"
-    decisions_prefix = configured_directory_from(config, "decisions_directory").rstrip("/") + "/"
-    session_prefix = configured_directory_from(config, "session_directory").rstrip("/") + "/"
+    if not vault.exists() and config.get("vault_path_source") != "config":
+        return []
+    prefixes = (
+        configured_directory_from(config, "patterns_directory").rstrip("/") + "/",
+        configured_directory_from(config, "knowledge_directory").rstrip("/") + "/",
+        configured_directory_from(config, "decisions_directory").rstrip("/") + "/",
+        configured_directory_from(config, "session_directory").rstrip("/") + "/",
+    )
     use_cache = search_cache_enabled()
-    index = _load_search_index(vault) if use_cache else _empty_search_index(vault)
-    seen: set[str] = set()
+    dir_filter = [str(d) for d in directories if str(d).strip()] if directories else None
+
+    candidates: list[dict[str, Any]] = []
+    if use_cache:
+        notes_paths = list(iter_notes(directories=dir_filter))
+        try:
+            db_path, fts5 = _sync_search_index(vault, notes_paths, scoped_directories=dir_filter)
+            rows = search_index.query_candidates(
+                db_path,
+                fts5,
+                parsed_query=parsed_query,
+                directories=dir_filter,
+                project=project,
+                memory_type=memory_type,
+                include_inactive=include_inactive,
+                include_sessions=include_sessions,
+            )
+            for row in rows:
+                metadata = row["metadata"]
+                if not _note_matches_filters(
+                    metadata,
+                    project=project,
+                    project_lower=project_lower,
+                    resolved_project_path=resolved_project_path,
+                    memory_type=memory_type,
+                    include_inactive=include_inactive,
+                    include_sessions=include_sessions,
+                ):
+                    continue
+                relative = str(row["relative"])
+                title = str(row["title"] or "")
+                haystack = str(row["haystack"] or "")
+                score = search_index.score_note_record(
+                    title_lower=title.lower(),
+                    haystack_lower=haystack.lower(),
+                    relative=relative,
+                    metadata=metadata,
+                    parsed_query=parsed_query,
+                    project_lower=project_lower,
+                    prefixes=prefixes,
+                )
+                if parsed_query["raw"] and score <= 0:
+                    continue
+                candidates.append(
+                    {
+                        "path": vault / relative,
+                        "relative": relative,
+                        "metadata": metadata,
+                        "body": str(row["excerpt"] or ""),
+                        "title": title,
+                        "score": score,
+                        "modified": float(row["modified"] or 0.0),
+                    }
+                )
+        except (sqlite3.Error, OSError, ValueError):
+            use_cache = False
+
+    if not use_cache:
+        for path in iter_notes(directories=dir_filter):
+            relative = path.relative_to(vault).as_posix()
+            metadata, body = read_note(path)
+            metadata = redact_value(metadata) if isinstance(metadata, dict) else {}
+            if not _note_matches_filters(
+                metadata,
+                project=project,
+                project_lower=project_lower,
+                resolved_project_path=resolved_project_path,
+                memory_type=memory_type,
+                include_inactive=include_inactive,
+                include_sessions=include_sessions,
+            ):
+                continue
+            clean_body = redact_text(body)
+            title = note_title(path, metadata)
+            haystack = note_text(path, metadata, clean_body)
+            _, _, modified = _stat_note(path)
+            score = search_index.score_note_record(
+                title_lower=title.lower(),
+                haystack_lower=haystack.lower(),
+                relative=relative,
+                metadata=metadata,
+                parsed_query=parsed_query,
+                project_lower=project_lower,
+                prefixes=prefixes,
+            )
+            if parsed_query["raw"] and score <= 0:
+                continue
+            candidates.append(
+                {
+                    "path": path,
+                    "relative": relative,
+                    "metadata": metadata,
+                    "body": clean_excerpt(clean_body, SEARCH_EXCERPT_CHARS),
+                    "title": title,
+                    "score": score,
+                    "modified": modified,
+                }
+            )
+
+    candidates.sort(key=lambda item: (item["score"], item["modified"]), reverse=True)
+
+    target_limit = max(1, min(limit, 50))
     results: list[dict[str, Any]] = []
     published_paths: set[str] | None = None
     distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]] = {}
-    dirty = False
-    for path in iter_notes():
-        relative = str(path.relative_to(vault))
-        if not _note_in_directories(relative, directories):
-            continue
-        seen.add(relative)
-        if use_cache:
-            before = index.get("notes", {}).get(relative)
-            record = _cached_note_record(path, relative, index)
-            if not record.get("cache_hit") or not isinstance(before, dict):
-                dirty = True
-            full = str(record.get("haystack") or "")
-            metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-            title = str(record.get("title") or note_title(path, metadata))
-            body = str(record.get("excerpt") or "")
-            modified = float(record.get("modified") or 0)
-        else:
-            metadata, body = read_note(path)
-            full = note_text(path, metadata, body)
-            title = note_title(path, metadata)
-            _, _, modified = _stat_note(path)
-        if not include_inactive and str(metadata.get("status") or "active") in {"superseded", "revoked", "conflict", "ignored", "pending"}:
-            continue
-        raw_types = {
-            str(metadata.get(key) or "").casefold()
-            for key in ("memory_type", "type")
-            if metadata.get(key)
-        }
-        resolved_type = str(metadata.get("memory_type") or metadata.get("type") or "").casefold()
-        validation_types = {"validation", "test-fixture"}
-        fixture_type = raw_types & validation_types
-        requested_type = memory_type.casefold()
-        if fixture_type and requested_type not in validation_types:
-            continue
-        if not include_sessions and str(metadata.get("type") or "") == "session-evidence":
-            continue
-        if memory_type and requested_type != resolved_type and requested_type not in fixture_type:
-            continue
-        note_project = str(metadata.get("project") or "").strip()
-        note_project_path = str(metadata.get("project_path") or metadata.get("project_key") or "").strip()
-        if project_lower:
-            project_scoped = metadata.get("scope") == "project" or bool(note_project or note_project_path)
-            if project_scoped:
-                if Path(project).is_absolute():
-                    if not note_project_path or str(Path(note_project_path).expanduser().resolve()) != str(Path(project).expanduser().resolve()):
-                        continue
-                else:
-                    display_name = note_project or (Path(note_project_path).name if note_project_path else "")
-                    if not display_name or display_name.casefold() != project_lower:
-                        continue
+    for item in candidates:
+        metadata = item["metadata"]
+        relative = item["relative"]
+        path = item["path"]
         if not include_inactive and metadata.get("managed_by") == "akb-sync":
             from memory_sync import published_notes
 
@@ -754,63 +871,26 @@ def search_notes(
                 published_paths = published_notes()
             if relative not in published_paths:
                 continue
-        if not include_inactive and metadata.get("source") == "gemini-distiller" and not _current_distilled_output(path, metadata, distilled_source_snapshots):
-            continue
-        title_lower = title.lower()
-        score = 0
-        for token in query_tokens:
-            if token in title_lower:
-                score += 12
-            elif token in full:
-                score += 3
-            elif len(token) >= 4 and all("\u3400" <= char <= "\u9fff" for char in token):
-                title_hits = _ordered_cjk_fragment_hits(token, title_lower)
-                body_hits = _ordered_cjk_fragment_hits(token, full)
-                if title_hits >= 2:
-                    score += 8
-                elif body_hits >= 2:
-                    score += 4
-        if query_tokens and not score:
-            continue
-        if not query_tokens:
-            score = 1
-        if relative.startswith(patterns_prefix):
-            score += 10
-        elif relative.startswith(knowledge_prefix):
-            score += 8
-        elif relative.startswith(decisions_prefix):
-            score += 7
-        elif relative.startswith(session_prefix):
-            score -= 1
-        if project_lower and str(metadata.get("project") or "").lower().strip() == project_lower:
-            score += 8
-        if project_lower and (
-            metadata.get("context_role") == "project-overview"
-            or metadata.get("project_overview") is True
+        if (
+            not include_inactive
+            and metadata.get("source") == "gemini-distiller"
+            and not _current_distilled_output(path, metadata, distilled_source_snapshots)
         ):
-            score += 4
+            continue
         results.append(
             {
                 "path": path,
                 "relative": relative,
-                "metadata": metadata,
-                "body": body,
-                "title": title,
-                "score": score,
-                "modified": modified,
+                "metadata": redact_value(metadata),
+                "body": redact_text(item["body"]),
+                "title": redact_text(item["title"]),
+                "score": item["score"],
+                "modified": item["modified"],
             }
         )
-    if use_cache:
-        notes = index.setdefault("notes", {})
-        extra = [key for key in list(notes) if key not in seen and not (vault / key).is_file()]
-        if extra:
-            for key in extra:
-                notes.pop(key, None)
-            dirty = True
-        if dirty:
-            _save_search_index(index)
-    results.sort(key=lambda item: (item["score"], item["modified"]), reverse=True)
-    return results[: max(1, min(limit, 50))]
+        if len(results) >= target_limit:
+            break
+    return results
 
 
 def clean_excerpt(body: str, limit: int = 2600) -> str:
@@ -959,9 +1039,103 @@ def _resolve_note_reference(
     return unique[0] if unique else None
 
 
+def _clean_note_reference(reference: str) -> str:
+    clean = reference.strip()
+    if clean.startswith("[[") and clean.endswith("]]"):
+        clean = clean[2:-2]
+    clean = clean.lstrip("!").split("|", 1)[0].split("#", 1)[0].strip()
+    if not clean or clean.startswith(("http://", "https://")):
+        return ""
+    return clean
+
+
+def _resolve_direct_vault_note(reference: str, *, source_path: Path | None = None) -> Path | None:
+    clean = _clean_note_reference(reference)
+    if not clean:
+        return None
+    vault = vault_path()
+    direct_candidates: list[Path] = []
+    raw_path = Path(clean).expanduser()
+    if raw_path.is_absolute():
+        direct_candidates.append(raw_path)
+    else:
+        if source_path is not None:
+            direct_candidates.append(source_path.parent / raw_path)
+        direct_candidates.append(vault / raw_path)
+    for candidate in list(direct_candidates):
+        if candidate.suffix.lower() != ".md":
+            direct_candidates.append(candidate.with_suffix(".md"))
+    for candidate in direct_candidates:
+        safe = _safe_vault_path(candidate)
+        if safe is not None and safe.is_file() and safe.suffix.lower() == ".md" and safe.name.lower() != "readme.md":
+            return safe
+    return None
+
+
+def _note_index_from_graph(vault: Path, graph: dict[str, dict[str, Any]]) -> dict[str, list[Path]]:
+    index: dict[str, list[Path]] = {}
+
+    def add(key: str, path: Path) -> None:
+        normalized = key.replace("\\", "/").strip("/").casefold()
+        if not normalized:
+            return
+        rows = index.setdefault(normalized, [])
+        if path not in rows:
+            rows.append(path)
+
+    for rel, info in graph.items():
+        path = vault / rel
+        add(rel, path)
+        add(rel[:-3] if rel.endswith(".md") else rel, path)
+        add(path.name, path)
+        add(path.stem, path)
+        add(str(info.get("title") or path.stem.replace("-", " ")), path)
+    return index
+
+
+def _summary_from_graph(rel: str, info: dict[str, Any], excerpt_limit: int = 700) -> dict[str, Any]:
+    metadata = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+    excerpt = str(info.get("excerpt") or "")
+    if len(excerpt) > excerpt_limit:
+        excerpt = excerpt[:excerpt_limit].rstrip() + "…"
+    return {
+        "path": rel,
+        "title": redact_text(str(info.get("title") or Path(rel).stem.replace("-", " "))),
+        "type": redact_value(metadata.get("type", "")),
+        "project": redact_value(metadata.get("project", "")),
+        "updated": redact_value(metadata.get("updated", "")),
+        "excerpt": redact_text(excerpt),
+    }
+
+
 def resolve_note_reference(reference: str) -> Path:
     """把相对路径、文件名或笔记标题解析为 Vault 内的 Markdown 文件。"""
+    clean = _clean_note_reference(reference)
+    if not clean:
+        raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
+    vault = vault_path()
+    config = load_config()
+    direct = _resolve_direct_vault_note(clean)
+    if direct is not None:
+        relative = direct.relative_to(vault.resolve()).as_posix()
+        if _relative_in_search_scope(relative, config):
+            return direct
+
     notes = list(iter_notes())
+    if search_cache_enabled():
+        try:
+            db_path, _ = _sync_search_index(vault, notes)
+            rel_matches = search_index.lookup_reference_candidates(db_path, clean)
+            candidates = [vault / rel for rel in rel_matches if (vault / rel).is_file()]
+            unique = list(dict.fromkeys(candidates))
+            if len(unique) > 1:
+                raise AmbiguousNoteReference(reference, unique)
+            if len(unique) == 1:
+                return unique[0]
+            raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
+        except (sqlite3.Error, OSError):
+            pass
+
     path = _resolve_note_reference(
         reference,
         source_path=None,
@@ -1008,7 +1182,127 @@ def note_neighbors(
     include_backlinks: bool = True,
 ) -> dict[str, Any]:
     """返回一篇笔记的出链、反向链接和未解析链接。"""
+    vault = vault_path().resolve()
     notes = list(iter_notes())
+    visible_paths = {p.resolve() for p in notes}
+    maximum = max(1, min(int(limit), 50))
+
+    if search_cache_enabled():
+        try:
+            db_path, _ = _sync_search_index(vault, notes)
+            graph = search_index.load_link_graph_rows(db_path)
+            visible_index = _note_index_from_graph(vault, graph)
+            source = _resolve_note_reference(reference, source_path=None, notes=notes, index=visible_index)
+            if source is None:
+                all_notes = list(iter_all_notes())
+                all_index = _note_index(all_notes)
+                found_any = _resolve_note_reference(reference, source_path=None, notes=notes, index=all_index)
+                if found_any is not None:
+                    raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
+                raise FileNotFoundError(f"找不到 Vault 笔记：{reference}")
+            source = source.resolve()
+            if source not in visible_paths:
+                raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
+
+            source_rel = source.relative_to(vault).as_posix()
+            source_info = graph.get(source_rel)
+            if source_info is None:
+                source_targets = wikilink_targets(read_note(source)[1])
+                source_summary = _note_summary(source)
+            else:
+                source_targets = list(source_info.get("wikilinks") or [])
+                source_summary = _summary_from_graph(source_rel, source_info)
+
+            all_index_cache: dict[str, list[Path]] | None = None
+
+            def resolve_out_of_scope(target: str, src: Path) -> Path | None:
+                nonlocal all_index_cache
+                direct = _resolve_direct_vault_note(target, source_path=src)
+                if direct is not None and ".obsidian" not in direct.relative_to(vault).parts:
+                    return direct
+                if all_index_cache is None:
+                    all_index_cache = _note_index(list(iter_all_notes()))
+                return _resolve_note_reference(target, source_path=src, notes=notes, index=all_index_cache)
+
+            links: list[dict[str, Any]] = []
+            unresolved: list[str] = []
+            ambiguous: list[dict[str, Any]] = []
+            out_of_scope: list[dict[str, str]] = []
+            seen_paths: set[Path] = set()
+            for target in source_targets:
+                try:
+                    resolved = _resolve_note_reference(
+                        target, source_path=source, notes=notes, index=visible_index,
+                    )
+                    if resolved is None:
+                        resolved = resolve_out_of_scope(target, source)
+                except AmbiguousNoteReference as exc:
+                    ambiguous.append(
+                        {
+                            "target": target,
+                            "candidates": [str(path.relative_to(vault)) for path in exc.candidates],
+                        }
+                    )
+                    continue
+                if resolved is None:
+                    unresolved.append(target)
+                elif resolved.resolve() not in visible_paths:
+                    rel_oos = resolved.resolve().relative_to(vault).as_posix()
+                    out_of_scope.append(
+                        {
+                            "path": rel_oos,
+                            "title": note_title(resolved, read_note(resolved)[0]),
+                        }
+                    )
+                elif resolved.resolve() != source and resolved.resolve() not in seen_paths:
+                    resolved_res = resolved.resolve()
+                    seen_paths.add(resolved_res)
+                    rel_res = resolved_res.relative_to(vault).as_posix()
+                    info_res = graph.get(rel_res)
+                    links.append(_summary_from_graph(rel_res, info_res) if info_res else _note_summary(resolved_res))
+
+            backlinks: list[dict[str, Any]] = []
+            if include_backlinks:
+                for cand_rel, cand_info in graph.items():
+                    cand_path = (vault / cand_rel).resolve()
+                    if cand_path == source:
+                        continue
+                    for target in cand_info.get("wikilinks") or []:
+                        try:
+                            resolved = _resolve_note_reference(
+                                target, source_path=cand_path, notes=notes, index=visible_index,
+                            )
+                        except AmbiguousNoteReference as exc:
+                            ambiguous.append(
+                                {
+                                    "source": cand_rel,
+                                    "target": target,
+                                    "candidates": [str(path.relative_to(vault)) for path in exc.candidates],
+                                }
+                            )
+                            continue
+                        if resolved is not None and resolved.resolve() == source:
+                            backlinks.append(_summary_from_graph(cand_rel, cand_info))
+                            break
+
+            return {
+                "source": source_summary,
+                "links": links[:maximum],
+                "backlinks": backlinks[:maximum],
+                "unresolved_links": unresolved[:maximum],
+                "ambiguous_links": ambiguous[:maximum],
+                "out_of_scope_links": out_of_scope[:maximum],
+                "counts": {
+                    "links": len(links),
+                    "backlinks": len(backlinks),
+                    "unresolved_links": len(unresolved),
+                    "ambiguous_links": len(ambiguous),
+                    "out_of_scope_links": len(out_of_scope),
+                },
+            }
+        except (sqlite3.Error, OSError):
+            pass
+
     all_notes = list(iter_all_notes())
     index = _note_index(all_notes)
     source = _resolve_note_reference(
@@ -1022,14 +1316,12 @@ def note_neighbors(
     if source not in set(notes):
         raise FileNotFoundError(f"笔记不在当前 Agent 检索范围内：{reference}")
     _, body = read_note(source)
-    maximum = max(1, min(int(limit), 50))
 
-    links: list[dict[str, Any]] = []
-    unresolved: list[str] = []
-    ambiguous: list[dict[str, Any]] = []
-    out_of_scope: list[dict[str, str]] = []
-    visible_paths = set(notes)
-    seen_paths: set[Path] = set()
+    links = []
+    unresolved = []
+    ambiguous = []
+    out_of_scope = []
+    seen_paths = set()
     for target in wikilink_targets(body):
         try:
             resolved = _resolve_note_reference(
@@ -1048,7 +1340,7 @@ def note_neighbors(
             continue
         if resolved is None:
             unresolved.append(target)
-        elif resolved not in visible_paths:
+        elif resolved not in set(notes):
             out_of_scope.append(
                 {
                     "path": str(resolved.relative_to(vault_path())),
@@ -1059,7 +1351,7 @@ def note_neighbors(
             seen_paths.add(resolved)
             links.append(_note_summary(resolved))
 
-    backlinks: list[dict[str, Any]] = []
+    backlinks = []
     if include_backlinks:
         for candidate in notes:
             if candidate == source:
@@ -1103,11 +1395,9 @@ def note_neighbors(
     }
 
 
-def health_report(sample_limit: int = 20) -> dict[str, Any]:
+def health_report(sample_limit: int = 20, *, quick: bool = False) -> dict[str, Any]:
     """只读扫描 Vault 的 frontmatter、链接和原始采集状态。"""
-    notes = list(iter_notes())
-    all_notes = list(iter_all_notes())
-    index = _note_index(all_notes)
+    notes = list(iter_notes(readonly=True))
     maximum = max(1, min(int(sample_limit), 100))
     long_term_directories = {
         directory.rstrip("/")
@@ -1132,6 +1422,64 @@ def health_report(sample_limit: int = 20) -> dict[str, Any]:
 
     def is_long_term(relative: str, _metadata: dict[str, Any]) -> bool:
         return any(relative == directory or relative.startswith(f"{directory}/") for directory in long_term_directories)
+
+    if quick:
+        graph: dict[str, dict[str, Any]] = {}
+        if search_cache_enabled() and vault.is_dir():
+            try:
+                db_path, _ = _sync_search_index(vault, notes)
+                graph = search_index.load_link_graph_rows(db_path)
+            except (sqlite3.Error, OSError):
+                graph = {}
+        for path in notes:
+            relative = path.relative_to(vault).as_posix()
+            info = graph.get(relative)
+            if info is not None:
+                metadata = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+                links = list(info.get("wikilinks") or [])
+                title = str(info.get("title") or path.stem.replace("-", " "))
+            else:
+                metadata, body = read_note(path)
+                links = wikilink_targets(body)
+                title = note_title(path, metadata)
+            if not metadata and is_long_term(relative, metadata):
+                missing_frontmatter.append(relative)
+            if relative.startswith(current_session_directory.rstrip("/") + "/"):
+                if metadata.get("status") == "needs-distillation":
+                    pending_distillation += 1
+            if is_long_term(relative, metadata):
+                long_term_count += 1
+                title_paths.setdefault(title.casefold(), []).append(relative)
+                required = ("title", "type", "tags", "created", "updated")
+                absent = [key for key in required if not str(metadata.get(key) or "").strip()]
+                if absent:
+                    missing_fields_count += 1
+                    if len(missing_fields) < maximum:
+                        missing_fields.append({"path": relative, "missing": absent})
+                if len(links) < 2:
+                    underlinked.append(relative)
+        duplicate_titles = [
+            {"title": key, "paths": paths}
+            for key, paths in title_paths.items()
+            if len(paths) > 1
+        ]
+        return {
+            "vault": str(vault_path()),
+            "quick": True,
+            "notes_checked": len(notes),
+            "link_notes_checked": 0,
+            "long_term_notes_checked": long_term_count,
+            "pending_distillation": pending_distillation,
+            "missing_frontmatter": {"count": len(missing_frontmatter), "sample": missing_frontmatter[:maximum]},
+            "missing_long_term_fields": {"count": missing_fields_count, "sample": missing_fields},
+            "underlinked_long_term_notes": {"count": len(underlinked), "sample": underlinked[:maximum]},
+            "broken_wikilinks": {"count": 0, "sample": [], "skipped": True},
+            "ambiguous_wikilinks": {"count": 0, "sample": [], "skipped": True},
+            "duplicate_titles": duplicate_titles[:maximum],
+        }
+
+    all_notes = list(iter_all_notes())
+    index = _note_index(all_notes)
 
     for path in notes:
         relative = str(path.relative_to(vault))
@@ -1552,7 +1900,7 @@ def create_session_intake(
             "",
             "## 提炼状态",
             "- 本笔记先由本地 Hook 或 MCP 快速落盘。",
-            "- 后台 distiller 将使用固定的 gemini-3.8-flash-high 判断是否值得长期保存。",
+            "- 后台 distiller 将使用固定的 gpt-6-luna 判断是否值得长期保存。",
             f"- 原始摘录保留在 {session_directory()}；长期知识写入 {knowledge_directory()}、{patterns_directory()} 或 {decisions_directory()}。",
         ]
     )
@@ -1567,12 +1915,48 @@ def create_session_intake(
     )
 
 
+def _normalize_capture_scope(
+    *,
+    project: str,
+    project_path: str,
+    scope: str,
+    memory_type: str,
+) -> tuple[str, str, str, str]:
+    clean_project = str(project or "").strip()
+    clean_path = str(project_path or "").strip()
+    if clean_project and not clean_path and Path(clean_project).is_absolute():
+        clean_path = clean_project
+        clean_project = Path(clean_path).name
+    if clean_path:
+        clean_path = str(Path(clean_path).expanduser().resolve())
+        if not clean_project:
+            clean_project = Path(clean_path).name
+
+    clean_scope = str(scope or "").strip().lower()
+    if clean_scope not in {"", "user", "project"}:
+        raise ValueError("scope 必须为 user 或 project")
+    if not clean_scope:
+        clean_scope = "project" if (clean_project or clean_path) else "user"
+    if clean_scope == "user":
+        clean_project = ""
+        clean_path = ""
+
+    clean_type = str(memory_type or "").strip().lower()
+    allowed_types = {"", "user", "feedback", "project", "reference", "experience"}
+    if clean_type not in allowed_types:
+        raise ValueError("memory_type 无效")
+    return clean_project, clean_path, clean_scope, clean_type
+
+
 def create_capture_intake(
     *,
     source: str,
     title: str,
     summary: str = "",
     project: str = "",
+    project_path: str = "",
+    scope: str = "",
+    memory_type: str = "",
     raw_context: str = "",
     knowledge: list[str] | None = None,
     decisions: list[str] | None = None,
@@ -1581,6 +1965,12 @@ def create_capture_intake(
     tags: list[str] | None = None,
 ) -> Path:
     """把 MCP memory_capture 的输入作为候选材料写入配置的原始会话目录。"""
+    norm_project, norm_path, norm_scope, norm_type = _normalize_capture_scope(
+        project=project,
+        project_path=project_path,
+        scope=scope,
+        memory_type=memory_type,
+    )
     sections = []
     if raw_context.strip():
         sections.extend(["### 原始上下文", raw_context.strip()])
@@ -1597,19 +1987,28 @@ def create_capture_intake(
             sections.extend([heading, *[f"- {value}" for value in cleaned]])
     content = "\n\n".join(sections) or title
     stamp = now().strftime("%Y%m%d-%H%M%S")
-    unique = short_hash(f"{source}:{title}:{project}:{content}:{stamp}", length=10)
+    unique = short_hash(f"{source}:{title}:{norm_project}:{norm_path}:{norm_scope}:{content}:{stamp}", length=10)
     filename = f"intake-{slugify(source, 'agent')}-{stamp}-{unique}-{slugify(title)}.md"
+    extra_metadata: dict[str, Any] = {
+        "capture_kind": "memory_capture",
+        "scope": norm_scope,
+        "candidate_tags": sorted(set(slugify(tag, "tag") for tag in (tags or []))),
+    }
+    if norm_path:
+        extra_metadata["project_path"] = norm_path
+        extra_metadata["project_key"] = norm_path
+    elif norm_project:
+        extra_metadata["project_key"] = norm_project
+    if norm_type:
+        extra_metadata["memory_type"] = norm_type
     return create_session_intake(
         source=source,
         title=title,
         content=content,
-        project=project,
+        project=norm_project,
         session_id=f"capture-{unique}",
         filename=filename,
-        extra_metadata={
-            "capture_kind": "memory_capture",
-            "candidate_tags": sorted(set(slugify(tag, "tag") for tag in (tags or []))),
-        },
+        extra_metadata=extra_metadata,
     )
 
 
@@ -1779,7 +2178,7 @@ def cmd_status(_: argparse.Namespace) -> int:
 
 
 def cmd_health(args: argparse.Namespace) -> int:
-    print(json.dumps(health_report(sample_limit=args.sample_limit), ensure_ascii=False, indent=2))
+    print(json.dumps(health_report(sample_limit=args.sample_limit, quick=args.quick), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1813,17 +2212,30 @@ def cmd_context(args: argparse.Namespace) -> int:
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
+    norm_project, norm_path, norm_scope, norm_type = _normalize_capture_scope(
+        project=args.project,
+        project_path=args.project_path,
+        scope=args.scope,
+        memory_type=args.memory_type,
+    )
+    metadata_extra: dict[str, Any] = {"scope": norm_scope}
+    if norm_path:
+        metadata_extra["project_path"] = norm_path
+        metadata_extra["project_key"] = norm_path
+    if norm_type:
+        metadata_extra["memory_type"] = norm_type
     path = capture_note(
         source=args.source,
         title=args.title,
         summary=args.summary,
-        project=args.project,
+        project=norm_project,
         knowledge=args.knowledge,
         decisions=args.decisions,
         gotchas=args.gotchas,
         next_steps=args.next_steps,
         tags=args.tags,
         directory=args.directory,
+        metadata_extra=metadata_extra,
     )
     print(path)
     return 0
@@ -1941,19 +2353,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     health = subparsers.add_parser("health")
     health.add_argument("--sample-limit", type=int, default=20)
+    health.add_argument("--quick", action="store_true", help="跳过全库 wikilink 逐条校验，基于索引快速体检")
     health.set_defaults(func=cmd_health)
 
     runtime = subparsers.add_parser("runtime-status", help="只读汇总来源发现、同步与提炼状态，不调用模型")
     runtime.set_defaults(func=cmd_runtime)
 
-    sources = subparsers.add_parser("sources", help="只读盘点五端原生记忆与会话文件")
-    sources.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor"), default="all")
+    sources = subparsers.add_parser("sources", help="只读盘点六端原生记忆与会话文件")
+    sources.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"), default="all")
     sources.add_argument("--kind", choices=("all", "memory", "session"), default="all")
     sources.add_argument("--paths", action="store_true")
     sources.set_defaults(func=cmd_sources)
 
     sync = subparsers.add_parser("sync", help="本地增量同步；默认仅预览，不调用模型")
-    sync.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor"), default="all")
+    sync.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"), default="all")
     sync.add_argument("--kind", choices=("all", "memory", "session"), default="memory")
     sync.add_argument("--limit", type=int, default=0)
     sync.add_argument("--apply", action="store_true")
@@ -1994,6 +2407,9 @@ def build_parser() -> argparse.ArgumentParser:
     capture.add_argument("--title", required=True)
     capture.add_argument("--summary", default="")
     capture.add_argument("--project", default="")
+    capture.add_argument("--project-path", default="")
+    capture.add_argument("--scope", choices=("user", "project", ""), default="")
+    capture.add_argument("--memory-type", choices=("user", "feedback", "project", "reference", "experience", ""), default="")
     capture.add_argument("--knowledge", action="append", default=[])
     capture.add_argument("--decision", dest="decisions", action="append", default=[])
     capture.add_argument("--gotcha", dest="gotchas", action="append", default=[])

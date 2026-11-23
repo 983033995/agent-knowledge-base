@@ -318,6 +318,66 @@ class RetrievalTests(unittest.TestCase):
         self.assertFalse(args.apply)
         self.assertEqual(args.kind, "memory")
 
+    def test_sqlite_index_redacts_secrets_and_direct_read_skips_full_scan(self) -> None:
+        import sqlite3
+        path = Path(self.temp.name) / akb.knowledge_directory() / "sub" / "secret.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('---\ntitle: DirectNote\n---\n查询条目 api_key=fixture-sqlite-secret', encoding="utf-8")
+        akb.search_notes("查询条目")
+        db_path = akb.search_index.search_index_db_path(Path(self.temp.name) / "index.json")
+        self.assertTrue(db_path.is_file())
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT haystack, excerpt, metadata_json FROM notes").fetchall()
+            joined = json.dumps(rows, ensure_ascii=False)
+            self.assertNotIn("fixture-sqlite-secret", joined)
+            self.assertIn("REDACTED", joined)
+        finally:
+            conn.close()
+        with patch.object(akb, "iter_notes", side_effect=AssertionError("direct read must not walk vault")):
+            doc = akb.read_note_reference(f"{akb.knowledge_directory()}/sub/secret.md")
+        self.assertEqual(doc["title"], "DirectNote")
+
+    def test_mcp_search_metadata_quick_health_and_capture_scopes(self) -> None:
+        akb.write_note(
+            akb.knowledge_directory(),
+            "vps.md",
+            {"title": "VPS 节点", "scope": "user", "memory_type": "reference", "evidence_level": "verified", "updated": "2026-11-23"},
+            "RackNerd 节点配置",
+        )
+        rows = mcp_server.call_tool("memory_search", {"query": "RackNerd", "project": "/some/other/repo"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["scope"], "user")
+        self.assertEqual(rows[0]["type"], "reference")
+        self.assertEqual(rows[0]["evidence_level"], "verified")
+
+        quick = mcp_server.call_tool("memory_health", {"quick": True})
+        self.assertTrue(quick["quick"])
+        self.assertTrue(quick["broken_wikilinks"]["skipped"])
+
+        with patch.object(akb, "enqueue_distillation", return_value={"queued": True}):
+            user_res = mcp_server.call_tool("memory_capture", {
+                "source": "antigravity", "title": "全局技巧", "raw_context": "跨项目经验",
+            })
+            proj_res = mcp_server.call_tool("memory_capture", {
+                "source": "antigravity", "title": "项目技巧", "project": str(Path(self.temp.name) / "repo"),
+                "memory_type": "feedback", "raw_context": "项目经验",
+            })
+        user_meta, _ = akb.read_note(Path(user_res["path"]))
+        proj_meta, _ = akb.read_note(Path(proj_res["path"]))
+        self.assertEqual(user_meta["scope"], "user")
+        self.assertEqual(user_meta["project"], "")
+        self.assertEqual(proj_meta["scope"], "project")
+        self.assertEqual(proj_meta["project"], "repo")
+        self.assertEqual(proj_meta["project_path"], str((Path(self.temp.name) / "repo").resolve()))
+        self.assertEqual(proj_meta["memory_type"], "feedback")
+
+    def test_mcp_frame_rejects_oversized_content_length(self) -> None:
+        from io import BytesIO
+        fake_stdin = type("FakeStdin", (), {"buffer": BytesIO(b"Content-Length: 999999999\r\n\r\n{}")})()
+        with patch.object(sys, "stdin", fake_stdin), self.assertRaisesRegex(ValueError, "上限"):
+            mcp_server.read_message()
+
 
 if __name__ == "__main__":
     unittest.main()
