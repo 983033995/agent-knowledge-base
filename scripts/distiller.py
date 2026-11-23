@@ -51,12 +51,17 @@ from akb import (
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "distiller.json"
-FIXED_MODEL = "gemini-3.8-flash-high"
+FIXED_MODEL = "gpt-6-luna"
 DEFAULT_ENDPOINT = "http://127.0.0.1:8317/v1/chat/completions"
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 
 
 class DistillerError(RuntimeError):
     """提炼过程中的可预期错误。"""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 TRANSIENT_ERROR_MARKERS = (
@@ -132,11 +137,39 @@ def load_settings() -> dict[str, Any]:
     }
 
 
+def _log_max_bytes() -> int:
+    raw = os.environ.get("AKB_DISTILLER_LOG_MAX_BYTES")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_LOG_MAX_BYTES
+    try:
+        return max(1024, int(str(raw).strip()))
+    except ValueError:
+        return DEFAULT_LOG_MAX_BYTES
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
+    try:
+        if not log_path.exists() or log_path.stat().st_size < max_bytes:
+            return
+    except OSError:
+        return
+    second = log_path.with_name(log_path.name + ".2")
+    first = log_path.with_name(log_path.name + ".1")
+    try:
+        if first.exists():
+            os.replace(first, second)
+        os.replace(log_path, first)
+    except OSError:
+        pass
+
+
 def log_line(settings: dict[str, Any], message: str) -> None:
     state_dir = Path(settings["state_dir"])
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        with (state_dir / "distiller.log").open("a", encoding="utf-8") as handle:
+        log_path = state_dir / "distiller.log"
+        _rotate_log_if_needed(log_path, _log_max_bytes())
+        with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"[{iso_now()}] {redact_text(message)}\n")
     except OSError:
         # 日志不可写也不能反向影响当前 Agent 对话。
@@ -461,7 +494,7 @@ def backoff_seconds(attempts: int) -> float:
 
 def is_transient_error(exc: BaseException) -> bool:
     text = str(exc).lower()
-    if re.search(r"http 5\d\d", text):
+    if re.search(r"http (?:429|5\d\d)", text):
         return True
     return any(marker in text for marker in TRANSIENT_ERROR_MARKERS)
 
@@ -842,6 +875,53 @@ def content_text(value: Any) -> str:
     return ""
 
 
+def _extract_http_error_detail(exc: HTTPError) -> tuple[str, float | None]:
+    retry_after: float | None = None
+    try:
+        raw_header = exc.headers.get("Retry-After") if exc.headers else None
+        if raw_header is not None and str(raw_header).strip():
+            parsed = float(str(raw_header).strip())
+            if parsed > 0:
+                retry_after = min(1800.0, parsed)
+    except (TypeError, ValueError):
+        retry_after = None
+
+    detail = ""
+    try:
+        raw_bytes = exc.read(2048) if hasattr(exc, "read") else b""
+    except OSError:
+        raw_bytes = b""
+    finally:
+        try:
+            exc.close()
+        except OSError:
+            pass
+    if raw_bytes:
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if text:
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, dict):
+                    parts = [
+                        str(err.get(field) or "").strip()
+                        for field in ("code", "type", "message")
+                    ]
+                    detail = ": ".join(p for p in parts if p)
+                elif isinstance(err, str) and err.strip():
+                    detail = err.strip()
+                elif isinstance(payload.get("message"), str):
+                    detail = payload["message"].strip()
+            if not detail:
+                detail = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if detail:
+        detail = redact_text(re.sub(r"\s+", " ", detail))[:160]
+    return detail, retry_after
+
+
 def request_model(
     note_path: Path,
     settings: dict[str, Any],
@@ -917,7 +997,9 @@ def request_model(
         with urlopen(request, timeout=float(settings["timeout_seconds"])) as response:
             raw_response = response.read().decode("utf-8", errors="replace")
     except HTTPError as exc:
-        raise DistillerError(f"CLIProxyAPI 返回 HTTP {exc.code}") from exc
+        detail, retry_after = _extract_http_error_detail(exc)
+        message = f"CLIProxyAPI 返回 HTTP {exc.code}：{detail}" if detail else f"CLIProxyAPI 返回 HTTP {exc.code}"
+        raise DistillerError(message, retry_after=retry_after) from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise DistillerError(f"CLIProxyAPI 请求失败：{exc}") from exc
 
@@ -1108,7 +1190,7 @@ def _output_specs(
     base = f"distilled-{queue_key(intake_path)}-{source_hash}-{context_hash[:16]}"
     title = str(result["title"])
     patterns = list(result.get("patterns") or [])
-    tags = ["distilled", "model/gemini-3-8-flash-high"]
+    tags = ["distilled", f"model/{slugify(FIXED_MODEL, 'model')}"]
     if metadata.get("source"):
         tags.append(f"source/{slugify(str(metadata['source']), 'agent')}")
     if project:
@@ -1129,6 +1211,7 @@ def _output_specs(
         "project_path",
         "project_key",
         "scope",
+        "memory_type",
         "history_batch_id",
         "history_source_path",
         "history_project_path",
@@ -1613,11 +1696,28 @@ def process_entry(job_key: str, settings: dict[str, Any]) -> bool:
                     expected_input_hash=current_hash,
                 )
             except Exception as exc:
+                err_msg = f"标记提炼状态失败：{redact_text(str(exc))}"[:300]
                 current = _get_job(settings, "queue", job_key)
                 if current and _entry_matches_snapshot(current, snapshot):
+                    try:
+                        attempts = int(current.get("attempts", 0)) + 1
+                    except (TypeError, ValueError):
+                        attempts = 1
                     current.pop("processing", None)
-                    _put_job(settings, "queue", job_key, current)
-                log_line(settings, f"无法标记提炼状态 {note_path.name}：{exc}")
+                    current["attempts"] = attempts
+                    current["last_error"] = err_msg
+                    if attempts < max_attempts(settings):
+                        current["not_before"] = time.time() + backoff_seconds(attempts)
+                        _put_job(settings, "queue", job_key, current)
+                        log_line(settings, f"无法标记提炼状态，将退避重试 {note_path.name}：{err_msg}")
+                        return False
+                    current["failed_at"] = iso_now()
+                    failed_key = _failed_key(note_path, current_hash, current_context)
+                    _put_job(settings, "failed", failed_key, current)
+                    _delete_job(settings, "queue", job_key)
+                    log_line(settings, f"无法标记提炼状态，已隔离 {note_path.name}：{err_msg}")
+                    return True
+                log_line(settings, f"无法标记提炼状态 {note_path.name}：{err_msg}")
                 return False
 
     try:
@@ -1730,9 +1830,13 @@ def process_entry(job_key: str, settings: dict[str, Any]) -> bool:
                 except (TypeError, ValueError):
                     attempts = 1
                 if is_transient_error(exc) and attempts < max_attempts(settings):
+                    retry_after = getattr(exc, "retry_after", None)
+                    delay = backoff_seconds(attempts)
+                    if isinstance(retry_after, (int, float)) and retry_after > 0:
+                        delay = min(1800.0, max(delay, float(retry_after)))
                     entry["attempts"] = attempts
                     entry["last_error"] = error
-                    entry["not_before"] = time.time() + backoff_seconds(attempts)
+                    entry["not_before"] = time.time() + delay
                     entry.pop("processing", None)
                     _put_job(settings, "queue", job_key, entry)
                     log_line(settings, f"提炼暂时失败，将重试 {note_path.name}：{error}")

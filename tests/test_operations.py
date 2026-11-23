@@ -107,6 +107,7 @@ class OperationsTests(unittest.TestCase):
                 "unsafe_path": 1,
                 "changed_during_audit": 0,
             })
+            self.assertEqual(result["current_by_error"], {"unknown": 1})
             self.assertEqual(before, {path: path.read_bytes() for path in paths.values()})
             self.assertEqual(set(root.iterdir()), {vault})
 

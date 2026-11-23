@@ -30,6 +30,7 @@ def failure_audit_report() -> dict[str, Any]:
         settings = distiller.load_settings()
         _, failed_entries, backend = distiller._read_queue_state(settings)
         counts = Counter({category: 0 for category in _FAILURE_CATEGORIES})
+        current_by_error: Counter[str] = Counter()
         by_note: dict[str, tuple[tuple[str, str, str] | None, str]] = {}
 
         for _, entry in failed_entries:
@@ -90,6 +91,7 @@ def failure_audit_report() -> dict[str, Any]:
                 counts["legacy"] += 1
             else:
                 counts["current"] += 1
+                current_by_error[distiller._error_category(entry)] += 1
 
         return {
             "status": "ok",
@@ -97,6 +99,7 @@ def failure_audit_report() -> dict[str, Any]:
             "failed_total": len(failed_entries),
             "classified_total": sum(counts.values()),
             "counts": dict(counts),
+            "current_by_error": dict(sorted(current_by_error.items())),
             "read_only": True,
             "cloud_requests": 0,
         }
