@@ -190,6 +190,36 @@ class LifecycleTests(unittest.TestCase):
             lifecycle.capture('qoder', self.event(path))
         self.assertEqual(enqueue.call_count, 1)
 
+    def test_antigravity_capture_notices_full_transcript_mutation(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        transcript = logs / "transcript.jsonl"
+        full = logs / "transcript_full.jsonl"
+        compact = {
+            "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+            "truncated_fields": ["content"],
+            "content": "<USER_REQUEST>\nCOMPACT_QUESTION\n</USER_REQUEST>",
+        }
+        complete = {
+            "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+            "content": "<USER_REQUEST>\nFULL_QUESTION_LATE\n</USER_REQUEST>",
+        }
+        transcript.write_text(json.dumps(compact) + "\n", encoding="utf-8")
+        full.write_text(json.dumps(complete) + "\n", encoding="utf-8")
+        original = lifecycle.memory_sources.read_source
+
+        def mutate(item):
+            rows = original(item)
+            full.write_text(full.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            return rows
+
+        with patch.object(lifecycle.memory_sources, "read_source", side_effect=mutate):
+            result = lifecycle.capture("antigravity", {
+                "cwd": str(self.workspace), "session_id": "ag-full", "transcript_path": str(transcript),
+            })
+        self.assertEqual(result["reason"], "transcript_changed")
+        self.assertFalse(list((self.root / "vault").rglob("lifecycle-*.md")))
+
     def test_transcript_mutation_skips_inconsistent_snapshot(self):
         path = self.transcript()
         original = lifecycle.memory_sources.read_source
@@ -203,6 +233,33 @@ class LifecycleTests(unittest.TestCase):
             result = lifecycle.capture("qoder", self.event(path))
         self.assertEqual(result["reason"], "transcript_changed")
         self.assertFalse((self.root / "vault").exists())
+
+    def test_recall_drops_untagged_notes_and_empty_query_user_scope(self):
+        akb.write_note(
+            akb.knowledge_directory(), "untagged.md",
+            {"title": "未标注模式", "type": "pattern"},
+            "zzzzuntaggednoise 手写噪声",
+        )
+        akb.write_note(
+            akb.knowledge_directory(), "user.md",
+            {"title": "用户记忆", "type": "knowledge", "scope": "user"},
+            "yyyyusermemory 跨项目经验",
+        )
+        self.assertEqual(lifecycle.recall(str(self.workspace)), "")
+        self.assertEqual(lifecycle.recall(str(self.workspace), "unrelated query"), "")
+        self.assertEqual(lifecycle.recall(str(self.workspace), "zzzzuntaggednoise"), "")
+        matched = lifecycle.recall(str(self.workspace), "yyyyusermemory")
+        self.assertIn("yyyyusermemory", matched)
+        self.assertNotIn("zzzzuntaggednoise", matched)
+        akb.write_note(
+            akb.knowledge_directory(), "owned.md",
+            {"title": "项目笔记", "type": "knowledge", "project": "project", "project_path": str(self.workspace)},
+            "项目专属事实",
+        )
+        owned = lifecycle.recall(str(self.workspace))
+        self.assertIn("项目专属事实", owned)
+        self.assertNotIn("zzzzuntaggednoise", owned)
+        self.assertNotIn("yyyyusermemory", owned)
 
     def test_antigravity_global_recall_and_capture_without_workspace(self):
         akb.write_note(akb.knowledge_directory(), "global.md", {"title": "全局VPS", "scope": "user"}, "RackNerd 节点地址")

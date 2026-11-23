@@ -150,6 +150,145 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(failed["status"], "error")
         self.assertIn("distillation_failure_audit_unavailable", {item["code"] for item in failed["issues"]})
 
+    def test_retry_after_accepts_http_date_and_numeric_bounds(self):
+        import time
+        from email.message import Message
+        from email.utils import formatdate
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        future = formatdate(time.time() + 120, usegmt=True)
+        headers = Message()
+        headers["Retry-After"] = future
+        body = BytesIO(b'{"error":{"message":"token=sk-supersecretvalue1234567890"}}')
+        err = HTTPError("http://127.0.0.1/v1/chat/completions", 429, "Too Many Requests", headers, body)
+        try:
+            detail, retry_after = distiller._extract_http_error_detail(err)
+        finally:
+            err.close()
+        self.assertIsNotNone(retry_after)
+        self.assertGreater(retry_after, 30)
+        self.assertLessEqual(retry_after, 1800)
+        self.assertNotIn("sk-supersecretvalue1234567890", detail)
+
+        headers = Message()
+        headers["Retry-After"] = "Wed, 21 Oct 2015 07:28:00 GMT"
+        past = HTTPError("http://127.0.0.1/v1/chat/completions", 429, "Too Many Requests", headers, BytesIO(b""))
+        try:
+            _, past_delay = distiller._extract_http_error_detail(past)
+        finally:
+            past.close()
+        self.assertEqual(past_delay, 0.0)
+
+        headers = Message()
+        headers["Retry-After"] = "99999"
+        huge = HTTPError("http://127.0.0.1/v1/chat/completions", 429, "Too Many Requests", headers, BytesIO(b""))
+        try:
+            _, huge_delay = distiller._extract_http_error_detail(huge)
+        finally:
+            huge.close()
+        self.assertEqual(huge_delay, 1800.0)
+
+    def test_log_rotation_lock_is_released_and_ignores_symlink(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            env = {
+                "AKB_DISTILLER_STATE_DIR": str(state),
+                "AKB_DISTILLER_CONFIG": str(root / "absent.json"),
+                "AKB_DISTILLER_AUTOSTART": "0",
+                "AKB_DISTILLER_LOG_MAX_BYTES": "1024",
+            }
+            with patch.dict(os.environ, env):
+                settings = distiller.load_settings()
+                errors = []
+
+                def write_lines():
+                    try:
+                        for _ in range(15):
+                            distiller.log_line(settings, "concurrent-" + ("y" * 80))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=write_lines) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+                self.assertTrue(all(not thread.is_alive() for thread in threads))
+                self.assertEqual(errors, [])
+                distiller.log_line(settings, "after-lock")
+                current = (state / "distiller.log").read_text(encoding="utf-8")
+                self.assertIn("after-lock", current)
+                self.assertTrue((state / "distiller.log.lock").is_file())
+                outside = root / "outside.log"
+                outside.write_text("keep\n", encoding="utf-8")
+                linked = state / "linked"
+                linked.mkdir()
+                escaped = linked / "distiller.log"
+                escaped.symlink_to(outside)
+                distiller.log_line({"state_dir": linked}, "should-not-escape")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+
+    def test_distilling_metadata_write_failure_backs_off_and_quarantines(self):
+        import json
+        import time
+
+        import akb
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vault = root / "vault"
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "vault_path": str(vault),
+                "auto_discover_obsidian": False,
+                "session_directory": "00-Inbox/_agent-sessions",
+                "knowledge_directory": "10-技术笔记",
+                "patterns_directory": "10-技术笔记/patterns",
+                "decisions_directory": "10-技术笔记",
+                "managed_directories": ["00-Inbox/_agent-sessions", "10-技术笔记"],
+            }), encoding="utf-8")
+            env = {
+                "AKB_CONFIG": str(config),
+                "AKB_VAULT": str(vault),
+                "AKB_STATE_DB": str(root / "state.sqlite3"),
+                "AKB_SEARCH_INDEX": str(root / "index.json"),
+                "AKB_DISTILLER_STATE_DIR": str(root / "distill"),
+                "AKB_DISTILLER_CONFIG": str(root / "absent-distiller.json"),
+                "AKB_DISTILLER_AUTOSTART": "0",
+                "AKB_DISTILLER_ENABLED": "1",
+                "AKB_DISTILLER_MAX_ATTEMPTS": "2",
+            }
+            with patch.dict(os.environ, env):
+                akb._CONFIG_CACHE = None
+                akb._CONFIG_CACHE_KEY = None
+                try:
+                    intake = akb.create_capture_intake(
+                        source="codex", title="状态写失败", project="demo", raw_context="防死循环测试",
+                    )
+                    queued = distiller.enqueue(intake)
+                    self.assertTrue(queued["queued"])
+                    settings = distiller.load_settings()
+                    with distiller.queue_store(settings).read() as tx:
+                        job_key = tx.list_jobs(distiller.queue_namespace(settings), "queue")[0][0]
+                    before = time.time()
+                    with patch.object(distiller, "_write_note_metadata_unlocked", side_effect=OSError("disk error")):
+                        self.assertFalse(distiller.process_entry(job_key, settings))
+                        with distiller.queue_store(settings).read() as tx:
+                            pending = tx.list_jobs(distiller.queue_namespace(settings), "queue")[0][1]
+                        self.assertEqual(pending["attempts"], 1)
+                        self.assertGreater(float(pending["not_before"]) - before, 1)
+                        self.assertTrue(distiller.process_entry(job_key, settings))
+                    status = distiller.collect_status()
+                    self.assertEqual(status["queue"], 0)
+                    self.assertEqual(status["failed"], 1)
+                finally:
+                    akb._CONFIG_CACHE = None
+                    akb._CONFIG_CACHE_KEY = None
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -147,15 +147,40 @@ def _log_max_bytes() -> int:
         return DEFAULT_LOG_MAX_BYTES
 
 
-def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
+_LOG_LOCKS_GUARD = threading.Lock()
+_LOG_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _process_log_lock(lock_path: Path) -> threading.Lock:
+    key = str(lock_path)
+    with _LOG_LOCKS_GUARD:
+        lock = _LOG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOG_LOCKS[key] = lock
+        return lock
+
+
+def _log_file_is_safe(log_path: Path) -> bool:
     try:
-        if not log_path.exists() or log_path.stat().st_size < max_bytes:
+        if log_path.parent.is_symlink() or log_path.is_symlink():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _rotate_log_unlocked(log_path: Path, max_bytes: int) -> None:
+    try:
+        if not log_path.exists() or log_path.is_symlink() or log_path.stat().st_size < max_bytes:
             return
     except OSError:
         return
     second = log_path.with_name(log_path.name + ".2")
     first = log_path.with_name(log_path.name + ".1")
     try:
+        if first.is_symlink() or second.is_symlink():
+            return
         if first.exists():
             os.replace(first, second)
         os.replace(log_path, first)
@@ -163,14 +188,57 @@ def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
         pass
 
 
+def _open_log_lock(lock_path: Path) -> int:
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return os.open(str(lock_path), flags, 0o644)
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
+    if not _log_file_is_safe(log_path):
+        return
+    lock_path = log_path.with_name(log_path.name + ".lock")
+    try:
+        with _process_log_lock(lock_path):
+            fd = _open_log_lock(lock_path)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                _rotate_log_unlocked(log_path, max_bytes)
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+    except OSError:
+        return
+
+
 def log_line(settings: dict[str, Any], message: str) -> None:
     state_dir = Path(settings["state_dir"])
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         log_path = state_dir / "distiller.log"
-        _rotate_log_if_needed(log_path, _log_max_bytes())
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"[{iso_now()}] {redact_text(message)}\n")
+        if not _log_file_is_safe(log_path):
+            return
+        line = f"[{iso_now()}] {redact_text(message)}\n"
+        lock_path = log_path.with_name(log_path.name + ".lock")
+        with _process_log_lock(lock_path):
+            fd = _open_log_lock(lock_path)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                if not _log_file_is_safe(log_path):
+                    return
+                _rotate_log_unlocked(log_path, _log_max_bytes())
+                if log_path.is_symlink():
+                    return
+                with log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
     except OSError:
         # 日志不可写也不能反向影响当前 Agent 对话。
         pass
@@ -558,23 +626,46 @@ def acquire_worker_lock(lock_path: Path) -> bool:
     return False
 
 
+def _open_worker_output(state_dir: Path):
+    """Append-only worker stderr that is not distiller.log and is not a symlink."""
+    log_path = state_dir / "distiller-worker.log"
+    try:
+        if not _log_file_is_safe(log_path):
+            return None
+        flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(str(log_path), flags, 0o644)
+    except OSError:
+        return None
+    try:
+        if log_path.is_symlink():
+            os.close(descriptor)
+            return None
+        return os.fdopen(descriptor, "ab", closefd=True)
+    except OSError:
+        os.close(descriptor)
+        return None
+
+
 def spawn_worker(settings: dict[str, Any]) -> None:
     state_dir = Path(settings["state_dir"])
     state_dir.mkdir(parents=True, exist_ok=True)
-    log_path = state_dir / "distiller.log"
-    log_handle = log_path.open("ab")
+    log_handle = _open_worker_output(state_dir)
+    stdout = log_handle if log_handle is not None else subprocess.DEVNULL
     try:
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "worker"],
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
+            stdout=stdout,
+            stderr=subprocess.STDOUT if log_handle is not None else subprocess.DEVNULL,
             close_fds=True,
             start_new_session=True,
         )
     finally:
-        log_handle.close()
+        if log_handle is not None:
+            log_handle.close()
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -875,14 +966,43 @@ def content_text(value: Any) -> str:
     return ""
 
 
+def _bounded_retry_after(seconds: float) -> float | None:
+    if seconds != seconds:  # NaN
+        return None
+    if seconds < 0:
+        return 0.0
+    if seconds > 1800.0:
+        return 1800.0
+    return float(seconds)
+
+
+def _parse_retry_after(raw_header: Any) -> float | None:
+    if raw_header is None:
+        return None
+    text = str(raw_header).strip()
+    if not text:
+        return None
+    try:
+        return _bounded_retry_after(float(text))
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    delay = (moment - datetime.now(timezone.utc)).total_seconds()
+    return _bounded_retry_after(delay)
+
+
 def _extract_http_error_detail(exc: HTTPError) -> tuple[str, float | None]:
     retry_after: float | None = None
     try:
         raw_header = exc.headers.get("Retry-After") if exc.headers else None
-        if raw_header is not None and str(raw_header).strip():
-            parsed = float(str(raw_header).strip())
-            if parsed > 0:
-                retry_after = min(1800.0, parsed)
+        retry_after = _parse_retry_after(raw_header)
     except (TypeError, ValueError):
         retry_after = None
 
