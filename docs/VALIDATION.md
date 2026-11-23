@@ -2,15 +2,16 @@
 
 ## 0.8.0 验证记录
 
-日期：2026-11-23（Asia/Shanghai）。本记录只陈述实际执行过的验证。
+日期：2026-11-23（Asia/Shanghai）。本记录只陈述实际执行过的验证。已完成 Codex 与 Cursor 跨厂商只读审计、隔离 worktree 并行加固、异构互审放行及主工作区全量复验。
 
 | 检查 | 结果 |
 |---|---|
-| Python 3.15.0 全量隔离测试 | 259 项通过，10.964 秒 |
-| 系统 Python 3.9.6 全量隔离测试 | 259 项中 258 项通过、1 项跳过（zstd 夹具），10.418 秒 |
+| Python 3.15.0 全量隔离测试（`-W error::ResourceWarning`） | 282 项通过，13.020 秒（0 warning） |
+| 系统 Python 3.9.6 全量隔离测试 | 282 项中 281 项通过、1 项跳过（zstd 夹具），11.778 秒 |
 | 六来源子进程适配器契约 | 六项均通过（含 `antigravity`）：`SessionStart`（`injectSteps`）、单次采集/排队、两条游标、重复 `stop`/`end` 幂等、工具/`thinking`/元数据/旧注入剥离 |
 | Antigravity 全局 Hook 干跑 | `~/.gemini/config/hooks.json` 的 `SessionStart` 与 `Stop` 隔离执行均返回退出码 0、零 stderr、合法 JSON |
-| wheel 构建与分发检查 | 已构建 `0.8.0` wheel 并通过 `check_distribution.py`（排除私人配置、运行态与 Vault） |
+| `SessionStart` 绝对路径去噪只读实测 | `lifecycle.recall("<WORKSPACE>/AI/poly-swarm", "")` 与 `"无关测试词XYZ"` 均返回空串（0 字符）；本仓工作区召回正常返回 1,901 字符 |
+| wheel 构建与分发检查 | 已重建 `0.8.0` wheel 并通过 `check_distribution.py`（排除私人配置、运行态与 Vault） |
 | `gpt-6-luna` 单次隔离 canary | 单次合成请求（0.02 秒）明确捕获脱敏错误：`CLIProxyAPI 返回 HTTP 401：Invalid API key`，未盲目重跑（待用户侧核对 `127.0.0.1:8317` 代理或环境密钥后重试） |
 
 ### 0.8.0 离线检索（对比 0.7.0 基线）
@@ -22,16 +23,17 @@
 
 所有特殊隔离项（同名项目 `scope`、非活动版本 `inactive`、默认排除 `fixture` 与显式 `fixture-opt-in`）通过率均为 100%。
 
-### 0.8.0 主 Vault（9,825 篇）只读性能实测
+### 0.8.0 主 Vault（9,884 篇）只读性能实测
 
-| 操作 | 0.8.0 实测前（11-23 剖析） | 0.8.0 实测（SQLite FTS5 + 索引/短路优化） |
-|---|---:|---:|
-| 首次建库 + 搜索 | 4,526.5 ms（旧 JSON） | 17,754.2 ms（全库一次性构建 FTS5，仅首轮一次） |
-| 热缓存 `search_notes`（10 次中位数） | 3,613.5 ms | **447.1 ms**（约快 8.1 倍） |
-| `build_context`（项目启动召回） | 3,219.8 ms | **238.4 ms**（约快 13.5 倍） |
-| `read_note_reference`（精确路径） | 3,410.0 ms | **0.59 ms**（O(1) 直达） |
-| `note_neighbors`（单篇图邻域） | — | **2,110.0 ms** |
-| `health_report(quick=True)` | — | **335.5 ms** |
+| 操作 | 0.8.0 实测前（11-23 剖析） | 初版 FTS5（9,825 篇） | 终版 Codex+Cursor 加固（9,884 篇） |
+|---|---:|---:|---:|
+| 首次建库 + 搜索 | 4,526.5 ms（旧 JSON） | 17,754.2 ms | 19,671.8 ms（Schema v2 一次性重建） |
+| 热缓存 `search_notes`（中位数） | 3,613.5 ms | 447.1 ms | **369.3 ms**（约快 9.8 倍） |
+| `iter_notes`（单遍 `scandir`） | 708.9 ms | — | **105.0 ms**（约快 6.8 倍） |
+| `build_context`（项目启动召回） | 3,219.8 ms | 238.4 ms | **205.7 ms**（约快 15.7 倍） |
+| `read_note_reference`（精确路径） | 3,410.0 ms | 0.59 ms | **0.42 ms**（O(1) 直达） |
+| `note_neighbors`（单篇图邻域） | 2,495.8 ms | 2,110.0 ms | **466.9 ms**（纯内存图解析，约快 5.3 倍） |
+| `health_report(quick=True)` | — | 335.5 ms | **360.6 ms** |
 
 ### 0.8.0 生产只读诊断观察
 

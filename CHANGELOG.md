@@ -2,11 +2,12 @@
 
 ## 0.8.0 — 2026-11-23
 
-- 检索引擎升级为独立 SQLite FTS5 增量索引（`search-index.sqlite3`）+ 中英混合/标识符分词与跨语概念扩展；热点路径移除全库重复脱敏、`resolve_note_reference` 路径查询 O(1) 短路、`iter_notes` 改用 `os.walk` 目录剪枝，并将溯源与同步校验延后到候选集命中后。
-- `note_neighbors` 优先复用缓存链接图，`health_report` 与 `memory_health` 新增 `quick` 快速模式。
-- Antigravity 接入为一等公民（`memory_sources` / `lifecycle` / `lifecycle_hook` / `memory_sync` / `validate_lifecycle` 六端契约与 `integrations/antigravity-hooks.json`），支持无工作区 Global Chat 召回与 `scope=user` 自动采集。
-- `memory_capture` 与 `akb capture` 补全可选 `scope`、`project_path`、`memory_type`；`memory_search` 返回附加 `project`/`scope`/`type`/`updated`/`evidence_level`；MCP 帧读取增加 2 MiB `Content-Length` 上限保护。
-- 后台提炼固定模型切换至 `gpt-6-luna`（保留历史 `source=gemini-distiller` / `managed_by=akb-distiller` 溯源兼容）；新增 `HTTP 429` 有界退避、`Retry-After` 支持、脱敏 HTTP 错误体摘要、写 `distilling` 状态失败防死循环退避、日志 5 MiB 自动轮转，以及 `failure-audit` 的 `current_by_error` 聚合维度。
+- 检索引擎升级为独立 SQLite FTS5 增量索引（`search-index.sqlite3`）+ 中英混合/标识符分词与跨语概念扩展；修正 `bm25(notes_fts, 0.0, 4.0, 1.0)` 列权重错位并下推 `memory_type`/`session-evidence` SQL 过滤，补充拉丁中缀子串回退；同步阶段合并 `os.scandir` 单遍 stat、以只读校验优先避免空写、按扫描可见范围清理过期索引行并转义目录 `LIKE` 通配符；重构损坏重建与锁竞争分离（`busy`/`locked` 绝不删库）及祖先目录/SQLite 旁车软链校验，并修复早期退出迭代器/测试连接关闭告警。
+- `note_neighbors` 缓存路径改用纯内存图解析消除全库反向链接遍历 syscall，`health_report` 与 `memory_health` 新增 `quick` 快速模式；`resolve_note_reference` 支持直接路径 O(1) 短路并对索引读回复验范围边界。
+- 强化绝对路径与生命周期去噪：`SessionStart` 取消 `clean_query` 未命中时的 `query=""` 兜底，绝对路径工作区在空查询下仅召回本项目笔记、非空查询仅允许本项目或显式 `scope=user`，拒绝未标作用域的手写笔记噪声。
+- Antigravity 接入为一等公民（`memory_sources` / `lifecycle` / `lifecycle_hook` / `memory_sync` / `validate_lifecycle` 六端契约与 `integrations/antigravity-hooks.json`），支持无工作区 Global Chat 召回与 `scope=user` 自动采集；解析阶段跳过 `ERROR`/`CANCELLED` 步骤、使用平衡标签栈剥离嵌套 `<akb-recalled-context>`/`<SYSTEM_MESSAGE>` 后再提取 `<USER_REQUEST>`，并安全关联同目录非软链 `transcript_full.jsonl`（含同步签名追踪与尾部非法 UTF-8 回退保留摘要）。
+- `memory_capture` 与 `akb capture` 补全可选 `scope`、`project_path`、`memory_type` 并校验非法参数；`memory_search` 返回附加 `project`/`scope`/`type`/`updated`/`evidence_level`；MCP 帧读取增加 2 MiB `Content-Length`、64 行/16 KiB 头部上限及非 UTF-8 `-32600` 防护。
+- 后台提炼固定模型切换至 `gpt-6-luna`（保留历史 `source=gemini-distiller` / `managed_by=akb-distiller` 溯源兼容）；新增 `HTTP 429` 有界退避、`Retry-After` 数字秒数与 HTTP-date 解析、脱敏 HTTP 错误体摘要、写 `distilling` 状态失败防死循环退避、基于线程锁+`fcntl` 侧车锁的日志 5 MiB 轮转与独立 `distiller-worker.log`，以及 `failure-audit` 的 `current_by_error` 聚合维度。
 
 ## Unreleased (merged into 0.8.0)
 
