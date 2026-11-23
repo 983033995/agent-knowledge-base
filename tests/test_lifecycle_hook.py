@@ -216,6 +216,41 @@ class LifecycleHookTests(unittest.TestCase):
         self.assertIn("scope: \"user\"", content)
         self.assertIn("全局跨项目经验", content)
 
+    def test_session_start_skips_untagged_noise_until_query_matches_user_scope(self):
+        directory = self.vault / "10-技术笔记"
+        directory.mkdir(parents=True)
+        (directory / "untagged.md").write_text(
+            "---\ntitle: 未标注\ntype: pattern\n---\nzzzzuntaggednoise 手写噪声\n",
+            encoding="utf-8",
+        )
+        (directory / "user.md").write_text(
+            "---\ntitle: 用户记忆\ntype: knowledge\nscope: user\n---\nyyyyusermemory 跨项目经验\n",
+            encoding="utf-8",
+        )
+        started = self.invoke("cursor", "start", {"workspace_roots": [str(self.workspace)]})
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(started.stdout, "")
+        self.assertEqual(started.stderr, "")
+        missed = self.invoke("antigravity", "start", {
+            "workspacePaths": [str(self.workspace)],
+            "conversationId": "noise",
+            "lastUserInput": "unrelated query",
+        })
+        self.assertEqual(missed.returncode, 0, missed.stderr)
+        self.assertEqual(json.loads(missed.stdout), {})
+        direct = self.invoke("qoder", "start", {"cwd": str(self.workspace)})
+        self.assertEqual(direct.stdout, "")
+        hit = self.invoke("antigravity", "start", {
+            "workspacePaths": [str(self.workspace)],
+            "conversationId": "hit",
+            "lastUserInput": "yyyyusermemory",
+        })
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        payload = json.loads(hit.stdout)
+        context = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("yyyyusermemory", context)
+        self.assertNotIn("zzzzuntaggednoise", context)
+
 
 if __name__ == "__main__":
     unittest.main()

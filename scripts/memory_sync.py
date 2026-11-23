@@ -452,6 +452,25 @@ def _cursor_composer_missing(path: Path, composer_id: str) -> bool:
         return False
 
 
+def _safe_antigravity_full_transcript(path: Path) -> Path | None:
+    """Sibling full transcript for an Antigravity summary, never via a symlink."""
+    if path.name != "transcript.jsonl" or path.parent.name != "logs" or path.parent.parent.name != ".system_generated":
+        return None
+    try:
+        parent = path.parent
+        if parent.is_symlink():
+            return None
+        candidate = parent / "transcript_full.jsonl"
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if resolved.is_symlink() or resolved.parent != parent.resolve() or resolved.name != "transcript_full.jsonl":
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
 def _file_signature(path: Path) -> list[int]:
     value = path.stat()
     signature = [value.st_mtime_ns, value.st_size]
@@ -460,6 +479,10 @@ def _file_signature(path: Path) -> list[int]:
         if wal.exists():
             value = wal.stat()
             signature.extend([value.st_mtime_ns, value.st_size])
+    full = _safe_antigravity_full_transcript(path)
+    if full is not None:
+        value = full.stat()
+        signature.extend([value.st_mtime_ns, value.st_size])
     return signature
 
 

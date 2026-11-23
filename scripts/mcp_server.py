@@ -29,6 +29,8 @@ SERVER_INFO = {
 }
 
 MAX_CONTENT_LENGTH = 2 * 1024 * 1024
+MAX_HEADER_LINES = 64
+MAX_HEADER_BYTES = 16 * 1024
 
 
 TOOLS = [
@@ -213,35 +215,58 @@ def send(message: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _read_bounded_line(limit: int, message: str) -> bytes:
+    line = sys.stdin.buffer.readline(limit + 1)
+    if len(line) > limit:
+        raise ValueError(message)
+    return line
+
+
 def read_message() -> dict[str, Any] | None:
     while True:
-        first = sys.stdin.buffer.readline()
+        first = _read_bounded_line(
+            MAX_CONTENT_LENGTH,
+            f"MCP 单行请求超出上限 ({MAX_CONTENT_LENGTH} bytes)",
+        )
         if not first:
             return None
         if first.strip():
             break
     if first.lower().startswith(b"content-length:"):
         headers = [first]
+        header_bytes = len(first)
+        if header_bytes > MAX_HEADER_BYTES:
+            raise ValueError(f"MCP header 超出上限 ({MAX_HEADER_BYTES} bytes)")
         while True:
-            line = sys.stdin.buffer.readline()
+            if len(headers) >= MAX_HEADER_LINES:
+                raise ValueError(f"MCP header 行数超出上限 ({MAX_HEADER_LINES})")
+            line = _read_bounded_line(
+                MAX_HEADER_BYTES,
+                f"MCP header 超出上限 ({MAX_HEADER_BYTES} bytes)",
+            )
             if not line:
                 return None
+            header_bytes += len(line)
+            if header_bytes > MAX_HEADER_BYTES:
+                raise ValueError(f"MCP header 超出上限 ({MAX_HEADER_BYTES} bytes)")
             headers.append(line)
             if line in (b"\n", b"\r\n"):
                 break
-        length = 0
+        length: int | None = None
         for header in headers:
             if header.lower().startswith(b"content-length:"):
                 raw_len = header.split(b":", 1)[1].strip()
                 try:
                     length = int(raw_len)
-                except ValueError:
-                    return {}
+                except ValueError as exc:
+                    raise ValueError("MCP Content-Length 无效") from exc
                 break
-        if length <= 0 or length > MAX_CONTENT_LENGTH:
-            if length > MAX_CONTENT_LENGTH:
-                raise ValueError(f"MCP Content-Length 超出上限 ({MAX_CONTENT_LENGTH} bytes)")
+        if length is None or length == 0:
             return {}
+        if length < 0:
+            raise ValueError("MCP Content-Length 无效")
+        if length > MAX_CONTENT_LENGTH:
+            raise ValueError(f"MCP Content-Length 超出上限 ({MAX_CONTENT_LENGTH} bytes)")
         payload = sys.stdin.buffer.read(length)
         if len(payload) != length:
             return None
@@ -250,10 +275,45 @@ def read_message() -> dict[str, Any] | None:
             raise ValueError(f"MCP 单行请求超出上限 ({MAX_CONTENT_LENGTH} bytes)")
         payload = first
     try:
-        value = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("MCP 载荷不是有效 UTF-8") from exc
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def bounded_int(value: Any, default: int, minimum: int, maximum: int, label: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            number = int(text, 10)
+        except ValueError as exc:
+            raise ValueError(f"{label} 必须是整数") from exc
+    elif isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} 必须是整数")
+    else:
+        number = value
+    if number < minimum or number > maximum:
+        raise ValueError(f"{label} 必须介于 {minimum} 和 {maximum} 之间")
+    return number
+
+
+def capture_scope(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("memory_capture 的 scope 必须是 user、project 或空字符串")
+    scope = value.strip().lower()
+    if scope not in {"", "user", "project"}:
+        raise ValueError("memory_capture 的 scope 必须是 user、project 或空字符串")
+    return scope
 
 
 def as_list(value: Any) -> list[str]:
@@ -279,7 +339,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
         rows = search_notes(
             query=str(arguments.get("query") or ""),
             project=str(arguments.get("project") or ""),
-            limit=int(arguments.get("limit") or 8),
+            limit=bounded_int(arguments.get("limit"), 8, 1, 20, "limit"),
             memory_type=str(arguments.get("memory_type") or ""),
             include_inactive=arguments.get("include_inactive") is True,
             include_sessions=arguments.get("include_sessions") is True,
@@ -312,12 +372,12 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             raise ValueError("memory_neighbors 需要 path")
         return note_neighbors(
             path,
-            limit=int(arguments.get("limit") or 20),
+            limit=bounded_int(arguments.get("limit"), 20, 1, 50, "limit"),
             include_backlinks=bool(arguments.get("include_backlinks", True)),
         )
     if name == "memory_health":
         return health_report(
-            sample_limit=int(arguments.get("sample_limit") or 20),
+            sample_limit=bounded_int(arguments.get("sample_limit"), 20, 1, 100, "sample_limit"),
             quick=arguments.get("quick") is True,
         )
     if name == "memory_capture":
@@ -330,7 +390,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             summary=str(arguments.get("summary") or ""),
             project=str(arguments.get("project") or ""),
             project_path=str(arguments.get("project_path") or ""),
-            scope=str(arguments.get("scope") or ""),
+            scope=capture_scope(arguments.get("scope", "")),
             memory_type=str(arguments.get("memory_type") or ""),
             raw_context=str(arguments.get("raw_context") or ""),
             knowledge=as_list(arguments.get("knowledge")),

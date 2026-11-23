@@ -455,6 +455,106 @@ class SourceTests(unittest.TestCase):
         for hidden in ('hunter2', 'LOCAL_META', 'SECRET_THINK', 'INTERMEDIATE_CALL', 'TOOL_OUTPUT_SECRET', 'SYSTEM_HIDDEN'):
             self.assertNotIn(hidden, joined)
 
+    def test_antigravity_skips_failed_steps_and_resolves_truncated_sibling(self):
+        logs = '.gemini/antigravity/brain/conv-trunc/.system_generated/logs'
+        full = {
+            'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': '<USER_REQUEST>\n<akb-recalled-context>RECALLED_SECRET</akb-recalled-context>\n完整问题 FULL_QUESTION\n</USER_REQUEST>',
+        }
+        rows = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'ERROR',
+             'content': '<USER_REQUEST>\nSHOULD_SKIP_ERROR\n</USER_REQUEST>'},
+            {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+             'truncated_fields': ['content'], 'content': 'SHORT_TRUNCATED'},
+            {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'CANCELLED',
+             'content': 'SHOULD_SKIP_CANCELLED'},
+            {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'tool_calls': [{'name': 'run_command'}], 'content': 'TOOL_NOISE'},
+            {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'status': 'DONE',
+             'content': '<akb-recalled-context>RECALLED_SECRET</akb-recalled-context>公开回答'},
+        ]
+        path = self.rows(logs + '/transcript.jsonl', *rows)
+        self.rows(logs + '/transcript_full.jsonl', full)
+        joined = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('FULL_QUESTION', joined)
+        self.assertIn('公开回答', joined)
+        for hidden in ('SHORT_TRUNCATED', 'SHOULD_SKIP_ERROR', 'SHOULD_SKIP_CANCELLED', 'TOOL_NOISE', 'RECALLED_SECRET'):
+            self.assertNotIn(hidden, joined)
+
+        outside = self.home / 'outside-secret.txt'
+        outside.write_text('OUTSIDE_SECRET\n', encoding='utf-8')
+        leaked = self.rows(logs + '/nested/transcript.jsonl', rows[1])
+        (leaked.parent / 'transcript_full.jsonl').symlink_to(outside)
+        leaked_text = '\n'.join(record['content'] for record in self.read(leaked, source='antigravity'))
+        self.assertNotIn('OUTSIDE_SECRET', leaked_text)
+        self.assertIn('SHORT_TRUNCATED', leaked_text)
+
+    def test_antigravity_keeps_compact_content_when_full_text_is_unavailable(self):
+        logs = '.gemini/antigravity/brain/conv-compact/.system_generated/logs'
+        row = {
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'truncated_fields': ['content'],
+            'content': '<USER_REQUEST>\nCOMPACT_QUESTION\n</USER_REQUEST>',
+        }
+        path = self.rows(logs + '/transcript.jsonl', row)
+        missing = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('COMPACT_QUESTION', missing)
+
+        self.rows(logs + '/transcript_full.jsonl', {
+            'step_index': 9, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': '<USER_REQUEST>\nOTHER_STEP\n</USER_REQUEST>',
+        })
+        mismatched = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('COMPACT_QUESTION', mismatched)
+        self.assertNotIn('OTHER_STEP', mismatched)
+
+    def test_antigravity_strips_recalled_request_before_extracting_user_request(self):
+        logs = '.gemini/antigravity/brain/conv-recall/.system_generated/logs'
+        path = self.rows(logs + '/transcript.jsonl', {
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': (
+                '<akb-recalled-context>\n<USER_REQUEST>example excerpt</USER_REQUEST>\n'
+                '<SYSTEM_MESSAGE>hidden system</SYSTEM_MESSAGE>\n</akb-recalled-context>\n'
+                '<USER_REQUEST>\n真实新问题 REAL_QUESTION\n</USER_REQUEST>'
+            ),
+        })
+        joined = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('REAL_QUESTION', joined)
+        self.assertNotIn('example excerpt', joined)
+        self.assertNotIn('hidden system', joined)
+
+    def test_antigravity_nested_injection_does_not_capture_example_request(self):
+        logs = '.gemini/antigravity/brain/conv-nested/.system_generated/logs'
+        path = self.rows(logs + '/transcript.jsonl', {
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': (
+                '<akb-recalled-context><SYSTEM_MESSAGE>hidden system</SYSTEM_MESSAGE>'
+                '<USER_REQUEST>example excerpt</USER_REQUEST></akb-recalled-context>'
+                '<USER_REQUEST>\n真实新问题 REAL_QUESTION\n</USER_REQUEST>'
+            ),
+        })
+        joined = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('REAL_QUESTION', joined)
+        self.assertNotIn('example excerpt', joined)
+        self.assertNotIn('hidden system', joined)
+
+    def test_antigravity_truncated_full_file_falls_back_to_compact_content(self):
+        logs = '.gemini/antigravity/brain/conv-partial/.system_generated/logs'
+        path = self.rows(logs + '/transcript.jsonl', {
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'truncated_fields': ['content'],
+            'content': '<USER_REQUEST>\nCOMPACT_QUESTION\n</USER_REQUEST>',
+        })
+        full = path.parent / 'transcript_full.jsonl'
+        payload = (json.dumps({
+            'step_index': 0, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'status': 'DONE',
+            'content': '<USER_REQUEST>\nFULL_SHOULD_NOT_WIN\n</USER_REQUEST>',
+        }, ensure_ascii=False) + '\n').encode('utf-8') + b'\xe4'
+        full.write_bytes(payload)
+        joined = '\n'.join(record['content'] for record in self.read(path, source='antigravity'))
+        self.assertIn('COMPACT_QUESTION', joined)
+        self.assertNotIn('FULL_SHOULD_NOT_WIN', joined)
+
 
 if __name__ == '__main__':
     unittest.main()

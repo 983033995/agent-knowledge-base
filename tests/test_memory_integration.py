@@ -73,6 +73,67 @@ class UnifiedIntegrationTests(unittest.TestCase):
                     akb._SEARCH_INDEX_MEM_KEY = None
             self.assertEqual(before, {path: Path(path).read_bytes() for path in before})
 
+    def test_late_antigravity_full_transcript_is_reread(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            logs = home / ".gemini/antigravity/brain/conv-late/.system_generated/logs"
+            logs.mkdir(parents=True)
+            transcript = logs / "transcript.jsonl"
+            compact = {
+                "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                "truncated_fields": ["content"],
+                "content": "<USER_REQUEST>\nCOMPACT_QUESTION\n</USER_REQUEST>",
+            }
+            transcript.write_text(json.dumps(compact, ensure_ascii=False) + "\n", encoding="utf-8")
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "vault_path": str(root / "vault"),
+                "auto_discover_obsidian": False,
+                "session_directory": "00-Inbox/_agent-sessions",
+                "knowledge_directory": "10-技术笔记",
+                "patterns_directory": "10-技术笔记/patterns",
+                "decisions_directory": "10-技术笔记",
+                "managed_directories": ["00-Inbox/_agent-sessions", "10-技术笔记"],
+            }), encoding="utf-8")
+            env = {
+                "AKB_VAULT": str(root / "vault"),
+                "AKB_CONFIG": str(config),
+                "AKB_SYNC_STATE_DIR": str(root / "sync"),
+                "AKB_STATE_DB": str(root / "state.sqlite3"),
+                "AKB_SEARCH_INDEX": str(root / "index.json"),
+                "AKB_DISTILLER_AUTOSTART": "0",
+                "AKB_DISTILLER_CONFIG": str(root / "absent-distiller.json"),
+            }
+            with patch.dict(os.environ, env):
+                akb._CONFIG_CACHE = None
+                akb._CONFIG_CACHE_KEY = None
+                try:
+                    first = memory_sync.sync_sources(home=home, source="antigravity", kind="session", apply=True)
+                    self.assertEqual(first["errors"], [])
+                    self.assertEqual(first["stats"]["read_files"], 1)
+                    vault_text = "\n".join(path.read_text(encoding="utf-8") for path in (root / "vault").rglob("*.md"))
+                    self.assertIn("COMPACT_QUESTION", vault_text)
+                    second = memory_sync.sync_sources(home=home, source="antigravity", kind="session", apply=True)
+                    self.assertEqual(second["stats"].get("unchanged_files", 0), 1)
+                    self.assertEqual(second["stats"].get("read_files", 0), 0)
+                    full = {
+                        "step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                        "content": "<USER_REQUEST>\nFULL_QUESTION_LATE\n</USER_REQUEST>",
+                    }
+                    (logs / "transcript_full.jsonl").write_text(json.dumps(full, ensure_ascii=False) + "\n", encoding="utf-8")
+                    third = memory_sync.sync_sources(home=home, source="antigravity", kind="session", apply=True)
+                    self.assertEqual(third["errors"], [])
+                    self.assertEqual(third["stats"].get("read_files", 0), 1)
+                    self.assertEqual(third["stats"].get("unchanged_files", 0), 0)
+                    vault_text = "\n".join(path.read_text(encoding="utf-8") for path in (root / "vault").rglob("*.md"))
+                    self.assertIn("FULL_QUESTION_LATE", vault_text)
+                finally:
+                    akb._CONFIG_CACHE = None
+                    akb._CONFIG_CACHE_KEY = None
+                    akb._SEARCH_INDEX_MEM = None
+                    akb._SEARCH_INDEX_MEM_KEY = None
+
     def test_new_management_tools_through_stdio(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -96,6 +157,46 @@ class UnifiedIntegrationTests(unittest.TestCase):
             self.assertEqual(result["records"], 0)
             self.assertFalse((root / "vault").exists())
             self.assertFalse((root / "sync").exists())
+
+    def test_mcp_frame_and_tool_arguments_fail_cleanly(self) -> None:
+        import io
+        from io import BytesIO
+
+        import mcp_server
+
+        def frame(data: bytes):
+            fake = type("FakeStdin", (), {"buffer": BytesIO(data)})()
+            with patch.object(sys, "stdin", fake):
+                return mcp_server.read_message()
+
+        oversized = b"Content-Length: 999999999\r\n\r\n{}"
+        with self.assertRaisesRegex(ValueError, "上限"):
+            frame(oversized)
+        with self.assertRaisesRegex(ValueError, "行数"):
+            frame(b"Content-Length: 2\r\n" + (b"X-Pad: 1\r\n" * 70) + b"\r\n{}")
+        with self.assertRaisesRegex(ValueError, "header"):
+            frame(b"Content-Length: 2\r\nX-Pad: " + (b"a" * 20000) + b"\r\n\r\n{}")
+        with self.assertRaisesRegex(ValueError, "无效"):
+            frame(b"Content-Length: -5\r\n\r\n")
+        with self.assertRaisesRegex(ValueError, "无效"):
+            frame(b"Content-Length: nope\r\n\r\n")
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            frame(b"Content-Length: 1\r\n\r\n\xff")
+
+        stdout = io.StringIO()
+        fake = type("FakeStdin", (), {"buffer": BytesIO(b"Content-Length: 1\r\n\r\n\xff")})()
+        with patch.object(sys, "stdin", fake), patch("sys.stdout", stdout):
+            self.assertEqual(mcp_server.main(), 0)
+        self.assertIn("-32600", stdout.getvalue())
+
+        with self.assertRaisesRegex(ValueError, "scope"):
+            mcp_server.call_tool("memory_capture", {"title": "拒绝", "scope": "global"})
+        with self.assertRaisesRegex(ValueError, "limit"):
+            mcp_server.call_tool("memory_search", {"query": "x", "limit": "nope"})
+        with self.assertRaisesRegex(ValueError, "limit"):
+            mcp_server.call_tool("memory_neighbors", {"path": "note.md", "limit": 1.5})
+        with self.assertRaisesRegex(ValueError, "sample_limit"):
+            mcp_server.call_tool("memory_health", {"sample_limit": "bad"})
 
 
 if __name__ == "__main__":

@@ -425,16 +425,22 @@ def _plain(value):
     return ''
 
 
-def _clean(text, role=None):
-    # Remove injected blocks, not a genuine user request following the block.
-    tags = {'system-reminder', 'environment_context', 'user_instructions', 'user_info',
-            'attached_files', 'tool_result', 'think', 'thinking', 'akb-recalled-context',
-            'additional_metadata', 'user_settings_change', 'system_message'}
-    token = re.compile(r'<(/?)([a-z][a-z0-9_-]*)\b[^>]*>', re.I)
+_INJECTED_TAGS = {
+    'system-reminder', 'environment_context', 'user_instructions', 'user_info',
+    'attached_files', 'tool_result', 'think', 'thinking', 'akb-recalled-context',
+    'additional_metadata', 'user_settings_change', 'system_message',
+}
+_INJECTED_TOKEN = re.compile(r'<(/?)([a-z][a-z0-9_-]*)\b[^>]*>', re.I)
+
+
+def _strip_injected_tags(text):
+    """Remove injected blocks by tag nesting, not by the first closing tag."""
+    if not isinstance(text, str) or not text:
+        return '' if not isinstance(text, str) else text
     stack, output, offset = [], [], 0
-    for match in token.finditer(text):
+    for match in _INJECTED_TOKEN.finditer(text):
         name = match[2].lower()
-        if name not in tags:
+        if name not in _INJECTED_TAGS:
             continue
         if not stack:
             output.append(text[offset:match.start()])
@@ -445,7 +451,12 @@ def _clean(text, role=None):
         offset = match.end()
     if not stack:
         output.append(text[offset:])
-    text = ''.join(output)
+    return ''.join(output)
+
+
+def _clean(text, role=None):
+    # Remove injected blocks, not a genuine user request following the block.
+    text = _strip_injected_tags(text)
     stripped = text.lstrip()
     if role == 'user' and (re.match(r'<(?:system-reminder|environment_context|user_instructions)\b',
                                    stripped, re.I)
@@ -647,19 +658,75 @@ def _memory(item):
     return [record]
 
 
+_ANTIGRAVITY_SKIP_STATUS = {'ERROR', 'CANCELLED'}
+
+
+def _antigravity_status(row):
+    return str((row or {}).get('status') or '').strip().upper()
+
+
+def _content_was_truncated(row):
+    fields = row.get('truncated_fields') if isinstance(row, dict) else None
+    if isinstance(fields, str):
+        parts = [part.strip().lower() for part in fields.split(',')]
+        return 'content' in parts
+    if isinstance(fields, (list, tuple)):
+        return any(str(item).strip().lower() == 'content' for item in fields)
+    return False
+
+
+def _sibling_regular_file(path, name):
+    """Same-directory regular file only. Symlinks and parent escapes are rejected."""
+    try:
+        parent = path.parent
+        if parent.is_symlink() or not parent.is_dir():
+            return None
+        candidate = parent / name
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if resolved.is_symlink() or resolved.parent != parent.resolve() or resolved.name != name:
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def _antigravity_full_steps(path):
+    if path.name != 'transcript.jsonl':
+        return {}
+    full_path = _sibling_regular_file(path, 'transcript_full.jsonl')
+    if full_path is None:
+        return {}
+    steps = {}
+    try:
+        with _text_stream(full_path) as handle:
+            for _, line in _lines(handle):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or _content_was_truncated(row):
+                    continue
+                step = row.get('step_index')
+                if step is None or step in steps:
+                    continue
+                steps[step] = row
+    except (OSError, UnicodeDecodeError, SourceReadError):
+        return {}
+    return steps
+
+
 def _antigravity_user_text(raw) -> str:
     if not isinstance(raw, str):
-        return _plain(raw)
+        raw = _plain(raw)
+    raw = _strip_injected_tags(raw)
     match = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', raw, re.DOTALL)
     if match:
-        return match.group(1)
-    cleaned = re.sub(
-        r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b[^>]*>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>',
-        '',
-        raw,
-        flags=re.DOTALL | re.I,
-    )
-    return cleaned
+        raw = match.group(1)
+    return _clean(raw, 'user')
 
 
 def _jsonl(item):
@@ -668,6 +735,7 @@ def _jsonl(item):
     if item['source'] == 'antigravity' and path.parent.name == 'logs' and path.parent.parent.name == '.system_generated':
         session_id = path.parent.parent.parent.name
     retained = 0
+    full_steps = None
     with _text_stream(path, item['format'] == 'jsonl.zstd') as handle:
         for number, line in _lines(handle):
             if not line.strip():
@@ -683,6 +751,19 @@ def _jsonl(item):
             client, event = item['source'], row.get('type')
             message = None
             if client == 'antigravity':
+                if _antigravity_status(row) in _ANTIGRAVITY_SKIP_STATUS:
+                    continue
+                if _content_was_truncated(row):
+                    if full_steps is None:
+                        full_steps = _antigravity_full_steps(path)
+                    replacement = full_steps.get(row.get('step_index')) if full_steps else None
+                    content = replacement.get('content') if isinstance(replacement, dict) else None
+                    if (isinstance(replacement, dict)
+                            and _antigravity_status(replacement) not in _ANTIGRAVITY_SKIP_STATUS
+                            and not _content_was_truncated(replacement)
+                            and isinstance(content, str) and content.strip()):
+                        row = dict(row)
+                        row['content'] = content
                 if event == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT':
                     user_text = _antigravity_user_text(row.get('content'))
                     message = {'role': 'user', 'content': user_text}
