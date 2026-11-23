@@ -25,8 +25,10 @@ from distiller import FIXED_MODEL
 
 SERVER_INFO = {
     "name": "agent-memory",
-    "version": "0.7.0",
+    "version": "0.8.0",
 }
+
+MAX_CONTENT_LENGTH = 2 * 1024 * 1024
 
 
 TOOLS = [
@@ -105,11 +107,13 @@ TOOLS = [
         "description": (
             "只读检查本地 Obsidian 知识库的 frontmatter、长期笔记字段、wikilink、"
             "重复标题、歧义链接和待提炼原始采集状态；不会自动改名、移动或删除文件。"
+            "设置 quick=true 可基于索引快速体检，跳过全库 wikilink 逐条解析。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sample_limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "quick": {"type": "boolean", "default": False, "description": "快速模式：跳过全库 wikilink 解析"},
             },
         },
     },
@@ -127,10 +131,13 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source": {"type": "string", "description": "codex、cursor、workbuddy 或 manual"},
+                "source": {"type": "string", "description": "antigravity、codex、cursor、qoder、workbuddy、deepseek 或 manual"},
                 "title": {"type": "string"},
                 "summary": {"type": "string"},
-                "project": {"type": "string"},
+                "project": {"type": "string", "description": "项目名或绝对路径；scope=user 时可留空"},
+                "project_path": {"type": "string", "description": "项目绝对路径，用于精确区分同名仓库"},
+                "scope": {"type": "string", "enum": ["user", "project"], "description": "user 表示跨项目全局共享记忆，project 表示绑定特定项目；缺省时有项目为 project，无项目为 user"},
+                "memory_type": {"type": "string", "enum": ["user", "feedback", "project", "reference", "experience"], "description": "可选长期记忆类型"},
                 "raw_context": {"type": "string", "description": "需要后台提炼的原始上下文，可选"},
                 "knowledge": {"type": "array", "items": {"type": "string"}},
                 "decisions": {"type": "array", "items": {"type": "string"}},
@@ -148,11 +155,11 @@ TOOLS = [
     },
     {
         "name": "memory_sources",
-        "description": "只读盘点 Qoder、Codex、WorkBuddy、DeepSeek Harness、Cursor 的原生记忆与会话来源，不读取正文、不修改客户端。",
+        "description": "只读盘点 Qoder、Codex、WorkBuddy、DeepSeek Harness、Cursor、Antigravity 的原生记忆与会话来源，不读取正文、不修改客户端。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source": {"type": "string", "enum": ["all", "qoder", "codex", "workbuddy", "deepseek", "cursor"], "default": "all"},
+                "source": {"type": "string", "enum": ["all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"], "default": "all"},
                 "kind": {"type": "string", "enum": ["all", "memory", "session"], "default": "all"},
                 "include_paths": {"type": "boolean", "default": False},
             },
@@ -160,11 +167,11 @@ TOOLS = [
     },
     {
         "name": "memory_sync",
-        "description": "把五端记忆增量同步到统一受管 Markdown；默认只预览，apply=true 才写入。仅本地处理、不调用模型，不修改原生文件，不自动合并语义冲突。",
+        "description": "把六端记忆增量同步到统一受管 Markdown；默认只预览，apply=true 才写入。仅本地处理、不调用模型，不修改原生文件，不自动合并语义冲突。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source": {"type": "string", "enum": ["all", "qoder", "codex", "workbuddy", "deepseek", "cursor"], "default": "all"},
+                "source": {"type": "string", "enum": ["all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"], "default": "all"},
                 "kind": {"type": "string", "enum": ["memory", "session", "all"], "default": "memory"},
                 "apply": {"type": "boolean", "default": False},
                 "limit": {"type": "integer", "minimum": 0, "default": 0},
@@ -207,9 +214,12 @@ def send(message: dict[str, Any]) -> None:
 
 
 def read_message() -> dict[str, Any] | None:
-    first = sys.stdin.buffer.readline()
-    if not first:
-        return None
+    while True:
+        first = sys.stdin.buffer.readline()
+        if not first:
+            return None
+        if first.strip():
+            break
     if first.lower().startswith(b"content-length:"):
         headers = [first]
         while True:
@@ -222,10 +232,22 @@ def read_message() -> dict[str, Any] | None:
         length = 0
         for header in headers:
             if header.lower().startswith(b"content-length:"):
-                length = int(header.split(b":", 1)[1].strip())
+                raw_len = header.split(b":", 1)[1].strip()
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    return {}
                 break
+        if length <= 0 or length > MAX_CONTENT_LENGTH:
+            if length > MAX_CONTENT_LENGTH:
+                raise ValueError(f"MCP Content-Length 超出上限 ({MAX_CONTENT_LENGTH} bytes)")
+            return {}
         payload = sys.stdin.buffer.read(length)
+        if len(payload) != length:
+            return None
     else:
+        if len(first) > MAX_CONTENT_LENGTH:
+            raise ValueError(f"MCP 单行请求超出上限 ({MAX_CONTENT_LENGTH} bytes)")
         payload = first
     try:
         value = json.loads(payload.decode("utf-8"))
@@ -267,6 +289,11 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
                 "path": row["relative"],
                 "title": row["title"],
                 "score": row["score"],
+                "project": str((row.get("metadata") or {}).get("project") or ""),
+                "scope": str((row.get("metadata") or {}).get("scope") or ""),
+                "type": str((row.get("metadata") or {}).get("memory_type") or (row.get("metadata") or {}).get("type") or ""),
+                "updated": str((row.get("metadata") or {}).get("updated") or (row.get("metadata") or {}).get("distilled_at") or ""),
+                "evidence_level": str((row.get("metadata") or {}).get("evidence_level") or ""),
                 "excerpt": clean_excerpt(row["body"], 1200),
             }
             for row in rows
@@ -289,7 +316,10 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             include_backlinks=bool(arguments.get("include_backlinks", True)),
         )
     if name == "memory_health":
-        return health_report(sample_limit=int(arguments.get("sample_limit") or 20))
+        return health_report(
+            sample_limit=int(arguments.get("sample_limit") or 20),
+            quick=arguments.get("quick") is True,
+        )
     if name == "memory_capture":
         title = str(arguments.get("title") or "").strip()
         if not title:
@@ -299,6 +329,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             title=title,
             summary=str(arguments.get("summary") or ""),
             project=str(arguments.get("project") or ""),
+            project_path=str(arguments.get("project_path") or ""),
+            scope=str(arguments.get("scope") or ""),
+            memory_type=str(arguments.get("memory_type") or ""),
             raw_context=str(arguments.get("raw_context") or ""),
             knowledge=as_list(arguments.get("knowledge")),
             decisions=as_list(arguments.get("decisions")),
@@ -371,7 +404,17 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
 
 def main() -> int:
     while True:
-        request = read_message()
+        try:
+            request = read_message()
+        except ValueError as exc:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": redact_text(str(exc))},
+                }
+            )
+            return 0
         if request is None:
             return 0
         method = request.get("method")

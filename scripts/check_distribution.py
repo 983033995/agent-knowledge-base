@@ -19,6 +19,7 @@ def main() -> int:
             if forbidden.intersection(parts) or Path(name).name in {"config.json", "distiller.json"} or "PROJECT-REVIEW-" in name:
                 raise ValueError("Distribution contains a private or runtime file: " + name)
         required = {"akb_runtime/scripts/akb.py", "akb_runtime/scripts/distiller.py",
+                    "akb_runtime/scripts/search_index.py",
                     "akb_runtime/akb_launcher.py", "akb_runtime/config.example.json",
                     "akb_runtime/distiller.example.json"}
         if not required.issubset(names):

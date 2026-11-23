@@ -1,3 +1,46 @@
+# 验证记录
+
+## 0.8.0 验证记录
+
+日期：2026-11-23（Asia/Shanghai）。本记录只陈述实际执行过的验证。
+
+| 检查 | 结果 |
+|---|---|
+| Python 3.15.0 全量隔离测试 | 259 项通过，10.964 秒 |
+| 系统 Python 3.9.6 全量隔离测试 | 259 项中 258 项通过、1 项跳过（zstd 夹具），10.418 秒 |
+| 六来源子进程适配器契约 | 六项均通过（含 `antigravity`）：`SessionStart`（`injectSteps`）、单次采集/排队、两条游标、重复 `stop`/`end` 幂等、工具/`thinking`/元数据/旧注入剥离 |
+| Antigravity 全局 Hook 干跑 | `~/.gemini/config/hooks.json` 的 `SessionStart` 与 `Stop` 隔离执行均返回退出码 0、零 stderr、合法 JSON |
+| wheel 构建与分发检查 | 已构建 `0.8.0` wheel 并通过 `check_distribution.py`（排除私人配置、运行态与 Vault） |
+| `gpt-6-luna` 单次隔离 canary | 单次合成请求（0.02 秒）明确捕获脱敏错误：`CLIProxyAPI 返回 HTTP 401：Invalid API key`，未盲目重跑（待用户侧核对 `127.0.0.1:8317` 代理或环境密钥后重试） |
+
+### 0.8.0 离线检索（对比 0.7.0 基线）
+
+| 集划分 | 0.7.0 Top-1 / Recall@3 | 0.8.0 Top-1 / Recall@3 / MRR@3 | 无答案返回空 |
+|---|---:|---:|---:|
+| 全部 120 条（含 104 可答） | 65.38% / 82.69% | **85.58% / 90.38% / 87.82%** | 100% |
+| 留出 35 条（含 24 可答） | 62.50% / 75.00% | **83.33% / 83.33% / 83.33%** | 100% |
+
+所有特殊隔离项（同名项目 `scope`、非活动版本 `inactive`、默认排除 `fixture` 与显式 `fixture-opt-in`）通过率均为 100%。
+
+### 0.8.0 主 Vault（9,825 篇）只读性能实测
+
+| 操作 | 0.8.0 实测前（11-23 剖析） | 0.8.0 实测（SQLite FTS5 + 索引/短路优化） |
+|---|---:|---:|
+| 首次建库 + 搜索 | 4,526.5 ms（旧 JSON） | 17,754.2 ms（全库一次性构建 FTS5，仅首轮一次） |
+| 热缓存 `search_notes`（10 次中位数） | 3,613.5 ms | **447.1 ms**（约快 8.1 倍） |
+| `build_context`（项目启动召回） | 3,219.8 ms | **238.4 ms**（约快 13.5 倍） |
+| `read_note_reference`（精确路径） | 3,410.0 ms | **0.59 ms**（O(1) 直达） |
+| `note_neighbors`（单篇图邻域） | — | **2,110.0 ms** |
+| `health_report(quick=True)` | — | **335.5 ms** |
+
+### 0.8.0 生产只读诊断观察
+
+- `sources` 已发现 `antigravity` 会话 `81` 篇（与原有的 `qoder=3130`、`codex=1230`、`workbuddy=1764`、`deepseek=79`、`cursor=263` 并列）。
+- `failure-audit` 汇总：`failed_total=1754`（`current=1171`、`legacy=411`、`already_succeeded=172`），其中 `current_by_error` 为 `HTTP400=747`、`HTTP401=148`、`HTTP429=87`、`HTTP503=97`、`HTTP403=83`、`timeout=5`、`network=3`、`invalid_response=1`。
+- 已将膨胀的 94.7 MiB `distiller.log`、残留 `.tmp` 及旧版 64 MiB `search-index.json` 隔离迁移至 `~/.skill-quarantine/2026-11-23/`；新日志已启用 5 MiB 自动轮转，新索引已切换至 `.distiller/search-index.sqlite3`。
+
+---
+
 # 0.7.0 验证记录
 
 日期：2026-10-28（Asia/Shanghai）。本记录只陈述实际执行过的验证。

@@ -11,7 +11,7 @@ akb knowledge-audit
 akb distill-retry --dry-run --error-contains "HTTP 400" --limit 3
 ```
 
-failure-audit 返回聚合分类，不输出会话正文、原始错误或私人路径；分类优先级包括越界、缺失、不可读、审计中变化、已成功、过期、旧格式、当前。它不证明上游已经恢复。knowledge-audit 汇总配置搜索范围，包含长期笔记之外的收件箱与其他可搜索目录；generated 字段才是生成笔记的专项计数。
+failure-audit 返回聚合分类与 `current_by_error`（按当前输入的错因聚合），不输出会话正文、原始错误或私人路径；分类优先级包括越界、缺失、不可读、审计中变化、已成功、过期、旧格式、当前。它不证明上游已经恢复。`health --quick` 可基于 FTS5 索引快速体检。knowledge-audit 汇总配置搜索范围，包含长期笔记之外的收件箱与其他可搜索目录；generated 字段才是生成笔记的专项计数。
 
 队列为零时 worker 不运行正常。发现本地来源不等于客户端连接；never_synced 不等于生命周期没有采集。两条链路应分别检查。
 

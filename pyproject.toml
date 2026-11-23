@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-knowledge-base-local"
-version = "0.7.0"
+version = "0.8.0"
 description = "Auditable local agent knowledge with Markdown storage and lifecycle capture"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -31,4 +31,4 @@ package-dir = {akb_runtime = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-akb_runtime = ["config.example.json", "distiller.example.json", "integrations/*.mjs", "integrations/*.example", "integrations/codex-hooks.json"]
+akb_runtime = ["config.example.json", "distiller.example.json", "integrations/*.mjs", "integrations/*.example", "integrations/codex-hooks.json", "integrations/antigravity-hooks.json"]

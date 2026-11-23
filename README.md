@@ -1,10 +1,10 @@
 # Agent Knowledge Base
 
-面向 Codex、Qoder、Cursor、WorkBuddy、DeepSeek Harness 的本地知识中枢。
-Markdown 是知识正文的唯一事实源；SQLite 保存队列、版本、来源映射和增量游标。
+面向 Codex、Qoder、Cursor、WorkBuddy、DeepSeek Harness、Antigravity 的本地知识中枢。
+Markdown 是知识正文的唯一事实源；SQLite 保存队列、版本、来源映射、增量游标与 FTS5 检索索引。
 生命周期 Hook 自动召回/采集，MCP 提供按需读取与显式沉淀。
 
-当前版本：0.7.0。支持 macOS、Linux 和 Python >=3.9；使用 fcntl，尚不支持原生 Windows。
+当前版本：0.8.0。支持 macOS、Linux 和 Python >=3.9；使用 fcntl，尚不支持原生 Windows。
 运行时只使用 Python 标准库；DeepSeek 插件契约测试需要 Node。
 仓库为私有，当前没有授予开源许可。
 
@@ -78,10 +78,11 @@ context_role: project-overview 或 project_overview: true 可标记稳定项目�
 
 - Codex、Qoder、WorkBuddy：SessionStart/Stop/SessionEnd 对应 akb-hook SOURCE start/stop/end。
 - Cursor：sessionStart/stop/sessionEnd，启动返回 additional_context，工作区归属不唯一时跳过。
+- Antigravity：SessionStart/Stop 对应 akb-hook antigravity start/stop，使用 camelCase 载荷并返回 injectSteps；支持按 lastUserInput 召回及无工作区 Global Chat 下的 `scope=user` 全局记忆，多工作区不猜测。
 - DeepSeek Harness：integrations/deepseek-memory.mjs 通过 Python bridge 接系统提示组装和会话事件；AKB_PYTHON 可指定 Python，默认 PATH 中的 python3。
 - Stop/End 只采集新增公开对话，剥离思考、工具内容和旧召回块，落盘入队后返回；不等待云端提炼，也不请求继续对话。
 
-[integrations/mcp.json.example](integrations/mcp.json.example) 与 [Codex Hook 示例](integrations/codex-hooks.json) 使用安装入口。
+[integrations/mcp.json.example](integrations/mcp.json.example)、[Codex Hook 示例](integrations/codex-hooks.json) 与 [Antigravity Hook 示例](integrations/antigravity-hooks.json) 使用安装入口。
 模板不是完整用户配置，合并时保留现有 Hook；不自动改变信任或权限。源码部署的旧绝对脚本路径仍受支持。
 WorkBuddy 的宿主启动事件若缺 cwd，适配命令应从 CODEBUDDY_PROJECT_DIR 补齐；不要猜测项目。
 已有会话不一定重新加载配置，需新会话验收。
@@ -96,7 +97,7 @@ MCP 提供 12 个工具：
 
 ## 异步提炼与可信度
 
-本项目保留既有固定模型 gemini-3.8-flash-high，通过配置的 OpenAI-compatible /v1/chat/completions 调用。
+本项目保留既有固定模型机制，当前固定模型为 gpt-6-luna，通过配置的 OpenAI-compatible /v1/chat/completions 调用。
 示例配置默认 enabled=false；启用前明确允许外发的会话范围。
 默认本机端点为 http://127.0.0.1:8317/v1/chat/completions。
 鉴权来源依次是 AKB_DISTILLER_API_KEY/CLIPROXY_API_KEY、本机 CLIProxyAPI 配置或显式 auth_command；
@@ -146,7 +147,7 @@ python3 scripts/check_distribution.py
 测试运行器强制临时 Vault、状态、缓存和模型配置，关闭后台自动启动。
 离线检索基准使用 120 条人工合成查询、15 篇笔记及独立留出标记，包含中文/英文 symbol 混合、无答案、同名项目、旧版本和夹具隔离。
 成绩只作为回归基线，不能代表生产相关率或用户收益。
-validate_lifecycle 证明五来源的子进程适配器契约，明确不等同于五端原生客户端验收。
+validate_lifecycle 证明六来源（含 Antigravity）的子进程适配器契约，明确不等同于各端原生客户端验收。
 
 CI 在干净 Ubuntu 上运行 Python 3.9/3.14、Node 22、上述隔离验证和 wheel 构建/安装，不使用生产密钥。
 没有 npm/PyPI 发布或公开部署流程。
