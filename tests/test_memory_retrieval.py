@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -76,6 +78,64 @@ class RetrievalTests(unittest.TestCase):
         self.note("b.md", project="demo", project_path="/two/demo")
         rows = akb.search_notes("数据库", project="/one/demo")
         self.assertEqual([row["path"] for row in rows], [first])
+
+    def test_absolute_project_recall_requires_binding_or_explicit_user_scope(self) -> None:
+        self.note("unmarked.md", "scopefixtureword")
+        self.note("name-only.md", "scopefixtureword", project="repo")
+        user = self.note("user.md", "scopefixtureword", scope="user")
+        self.note("other-project.md", "scopefixtureword", scope="project", project_path="/other/repo")
+        for cache in ("1", "0"):
+            with self.subTest(cache=cache), patch.dict(os.environ, {"AKB_SEARCH_CACHE": cache}):
+                self.assertEqual(akb.search_notes("", project="/workspace/repo"), [])
+                self.assertEqual([row["path"] for row in akb.search_notes(
+                    "scopefixtureword", project="/workspace/repo",
+                )], [user])
+        bound = self.note("bound.md", scope="project", project_path="/workspace/repo")
+        self.assertEqual([row["path"] for row in akb.search_notes("", project="/workspace/repo")], [bound])
+
+    def test_empty_query_reads_more_pages_when_first_hits_are_unpublished(self) -> None:
+        project = "/workspace/repo"
+        bound = self.note("published.md", scope="project", project_path=project)
+        for index in range(5):
+            akb.write_note(akb.patterns_directory(), f"unpublished-{index}.md", {
+                "title": "Unpublished", "scope": "project", "project_path": project, "managed_by": "akb-sync",
+            }, "This note has no live publication.")
+        with patch("memory_sync.published_notes", return_value=set()) as publications:
+            rows = akb.search_notes("", project=project, limit=1)
+        self.assertEqual([row["path"] for row in rows], [bound])
+        publications.assert_called_once()
+
+    def test_infix_recall_agrees_with_markdown_with_and_without_token_matches(self) -> None:
+        infix = self.note("infix.md", "The relevant identifier is xneedle.")
+        self.assertEqual([row["path"] for row in akb.search_notes("needle")], [infix])
+        token = self.note("token.md", "Another result spells it as needle.")
+        cached = [row["path"] for row in akb.search_notes("needle")]
+        with patch.dict(os.environ, {"AKB_SEARCH_CACHE": "0"}):
+            uncached = [row["path"] for row in akb.search_notes("needle")]
+        self.assertEqual(set(cached), {infix, token})
+        self.assertEqual(cached, uncached)
+        self.assertEqual(akb.search_notes("noanswermarkerxyz"), [])
+
+    def test_fts_title_weight_and_type_filter_apply_before_candidate_limit(self) -> None:
+        area = Path(self.temp.name) / akb.knowledge_directory()
+        area.mkdir(parents=True)
+        title_match = self.note("last-title.md", "filler", title="needle", type="feedback")
+        matching_type = self.note("last-type.md", "selector", title="filler", memory_type="feedback")
+        for index in range(2001):
+            (area / f"filler-{index:04}.md").write_text(
+                "---\ntitle: filler\ntype: knowledge\n---\nneedle selector\n", encoding="utf-8",
+            )
+        # Break timestamp ties so the weaker, newer body hits would win if the
+        # weight were still attached to the unindexed column.
+        os.utime(title_match, (1, 1))
+        os.utime(matching_type, (1, 1))
+        self.assertEqual(akb.search_notes("needle", limit=1)[0]["path"], title_match)
+        self.assertEqual([row["path"] for row in akb.search_notes(
+            "selector", memory_type="FEEDBACK",
+        )], [matching_type])
+        self.assertEqual([row["path"] for row in akb.search_notes(
+            "needle", memory_type="feedback",
+        )], [title_match])
 
     def test_user_memory_is_reusable_inside_project_scope(self) -> None:
         self.note("preference.md", body="用户偏好数据库操作先备份", memory_type="feedback", scope="user")
@@ -337,6 +397,107 @@ class RetrievalTests(unittest.TestCase):
         with patch.object(akb, "iter_notes", side_effect=AssertionError("direct read must not walk vault")):
             doc = akb.read_note_reference(f"{akb.knowledge_directory()}/sub/secret.md")
         self.assertEqual(doc["title"], "DirectNote")
+
+    def test_scan_range_prunes_still_existing_rows_and_fts_entries(self) -> None:
+        directory = akb.knowledge_directory()
+        a = akb.write_note(f"{directory}/team_1", "a.md", {"title": "Alpha"}, "scopeprune [[Beta]]")
+        b = akb.write_note(f"{directory}/teamA1", "b.md", {"title": "Beta"}, "scopeprune [[Alpha]]")
+        self.assertEqual({row["path"] for row in akb.search_notes("scopeprune")}, {a, b})
+        db = akb.search_index.search_index_db_path(Path(self.temp.name) / "index.json")
+
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config.update(search_all_markdown=True, search_exclude_directories=[f"{directory}/team_1"])
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(akb.search_notes("scopeprune", directories=[f"{directory}/team_1"]), [])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("SELECT relative FROM notes").fetchall(), [(f"{directory}/teamA1/b.md",)])
+            if conn.execute("SELECT value FROM meta WHERE key='fts5_enabled'").fetchone() == ("1",):
+                self.assertEqual(conn.execute("SELECT relative FROM notes_fts").fetchall(), [(f"{directory}/teamA1/b.md",)])
+        self.assertTrue(a.is_file())
+        self.assertEqual(akb.note_neighbors("Beta")["out_of_scope_links"], [
+            {"path": f"{directory}/team_1/a.md", "title": "Alpha"},
+        ])
+        with self.assertRaises(FileNotFoundError):
+            akb.resolve_note_reference("Alpha")
+
+        config.update(search_all_markdown=False, search_directories=["another-directory"])
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(akb.search_notes("scopeprune"), [])
+        self.assertEqual(akb.search_index.load_link_graph_rows(db), {})
+        self.assertTrue(b.is_file())
+
+    def test_sql_directory_filter_treats_percent_underscore_and_backslash_literally(self) -> None:
+        directory = akb.knowledge_directory()
+        specials = ("team_1", "team%1", r"team\1")
+        for name in (*specials, "teamA1"):
+            akb.write_note(f"{directory}/{name}", "note.md", {"title": name}, "marker")
+        self.assertEqual(len(akb.search_notes("marker")), 4)
+        db = akb.search_index.search_index_db_path(Path(self.temp.name) / "index.json")
+        for name in specials:
+            with self.subTest(directory=name):
+                rows = list(akb.search_index.query_candidates(
+                    db, False, parsed_query=akb.search_index.parse_query("marker"), prefixes=("x", "y", "z", "w"),
+                    directories=[f"{directory}/{name}"],
+                ))
+                self.assertEqual([row["relative"] for row in rows], [f"{directory}/{name}/note.md"])
+
+    def test_corrupt_index_is_rebuilt_and_busy_index_is_not_replaced(self) -> None:
+        name = self.note("recovery.md", "recoveryfixture", title="Recovery Title")
+        db = akb.search_index.search_index_db_path(Path(self.temp.name) / "index.json")
+        db.write_bytes(b"not a sqlite index" * 128)
+        with self.assertRaises(akb.search_index.IndexUnavailable):
+            akb.search_index.lookup_reference_candidates(db, "Recovery Title")
+        with self.assertRaises(akb.search_index.IndexUnavailable):
+            akb.search_index.load_link_graph_rows(db)
+        with self.assertRaises(akb.search_index.IndexUnavailable):
+            list(akb.search_index.query_candidates(
+                db, True, parsed_query=akb.search_index.parse_query("recoveryfixture"), prefixes=("x", "y", "z", "w"),
+            ))
+        self.assertEqual(akb.resolve_note_reference("Recovery Title"), name)
+        inode = db.stat().st_ino
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.note("new.md", "recoveryfixture", title="New Note")
+            self.assertEqual(len(akb.search_notes("recoveryfixture")), 2)
+            self.assertEqual(db.stat().st_ino, inode)
+            self.assertEqual(writer.execute("SELECT count(*) FROM notes").fetchone(), (1,))
+            writer.rollback()
+        self.assertEqual(len(akb.search_index.load_link_graph_rows(db)), 1)
+        self.assertEqual(len(akb.search_notes("recoveryfixture")), 2)
+        self.assertEqual(len(akb.search_index.load_link_graph_rows(db)), 2)
+
+    def test_index_rejects_symlink_ancestors_and_sqlite_sidecars(self) -> None:
+        self.note("safety.md", "guardfixture")
+        root = Path(self.temp.name)
+        target = root / "target"
+        target.mkdir()
+        link = root / "link"
+        link.symlink_to(target, target_is_directory=True)
+        with patch.dict(os.environ, {"AKB_SEARCH_INDEX": str(link / "index.sqlite3")}):
+            self.assertEqual(len(akb.search_notes("guardfixture")), 1)
+        self.assertEqual(list(target.iterdir()), [])
+        external = target / "untouched"
+        external.write_text("fixture", encoding="utf-8")
+        db = root / "blocked.sqlite3"
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                sidecar = db.with_name(db.name + suffix)
+                sidecar.symlink_to(external)
+                with patch.dict(os.environ, {"AKB_SEARCH_INDEX": str(db)}):
+                    self.assertEqual(len(akb.search_notes("guardfixture")), 1)
+                self.assertTrue(sidecar.is_symlink())
+                self.assertEqual(external.read_text(encoding="utf-8"), "fixture")
+                sidecar.unlink()
+                self.assertFalse(db.exists())
+
+    def test_warm_index_uses_read_connections_and_does_not_rewrite_migration_marker(self) -> None:
+        self.note("warm.md", "warmfixture")
+        self.assertEqual(len(akb.search_notes("warmfixture")), 1)
+        with patch.object(akb.search_index, "_open_index_db", wraps=akb.search_index._open_index_db) as opens:
+            with patch.object(akb.search_index, "_write_legacy_json_tombstone", side_effect=AssertionError):
+                self.assertEqual(len(akb.search_notes("warmfixture")), 1)
+        self.assertTrue(opens.call_args_list)
+        self.assertTrue(all(not call.kwargs["writable"] for call in opens.call_args_list))
 
     def test_mcp_search_metadata_quick_health_and_capture_scopes(self) -> None:
         akb.write_note(

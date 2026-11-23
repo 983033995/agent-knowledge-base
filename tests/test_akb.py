@@ -154,6 +154,21 @@ class KnowledgeBaseTests(unittest.TestCase):
         )
         self.assertEqual(graph["unresolved_links"], [])
 
+    def test_backlinks_resolve_relative_paths_and_aliases_without_per_link_filesystem_reads(self) -> None:
+        vault = akb.vault_path()
+        akb.write_note("10-技术笔记/group", "Anchor.md", {"title": "Known Title"}, "Anchor")
+        akb.write_note("10-技术笔记/other", "FromAlias.md", {"title": "Alias source"}, "[[Known Title]]")
+        akb.write_note("10-技术笔记/other", "FromPath.md", {"title": "Path source"}, "[[../group/Anchor]]")
+        unrelated = vault / "10-技术笔记" / "other"
+        for index in range(100):
+            (unrelated / f"unrelated-{index}.md").write_text("[[Missing-A]] [[Missing-B]]", encoding="utf-8")
+        akb.note_neighbors("Known Title")  # warm the index
+        with patch.object(akb, "_safe_vault_path", wraps=akb._safe_vault_path) as checked:
+            graph = akb.note_neighbors("Known Title")
+        self.assertEqual({row["title"] for row in graph["backlinks"]}, {"Alias source", "Path source"})
+        self.assertEqual(graph["counts"]["backlinks"], 2)
+        self.assertEqual(checked.call_count, 3)  # source plus two returned notes
+
     def test_health_and_neighbors_report_ambiguous_wikilinks(self) -> None:
         metadata = {
             "type": "knowledge",
