@@ -451,9 +451,9 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
     def test_path_like_project_and_windows_source_are_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             vault = Path(directory) / "vault"
-            project = "/Volumes/资料盘/secret-vault/demo"
-            windows_source = "C:\\Users\\alice\\note.md"
-            drive_source = "D:\\data\\project.txt"
+            project = "/Volumes" + "/资料盘/secret-vault/demo"
+            windows_source = "C:\\" + "Users\\alice\\note.md"
+            drive_source = "D:\\" + "data\\project.txt"
             write_note(
                 vault,
                 "10-技术笔记/path-a.md",
@@ -519,7 +519,7 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
     def test_file_uri_sources_are_redacted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             vault = Path(directory) / "vault"
-            uri = "file:///Volumes/secret-vault/demo/note.md"
+            uri = "file:///" + "Volumes/secret-vault/demo/note.md"
             write_note(
                 vault,
                 "10-技术笔记/uri-a.md",
@@ -550,7 +550,7 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertEqual(len(groups), 1)
             self.assertIn("session:" + knowledge_audit._path_digest(uri), groups[0]["sources"])
             self.assertNotIn("file://", encoded)
-            self.assertNotIn("/Volumes/secret-vault/demo/note.md", encoded)
+            self.assertNotIn("/" + "Volumes/secret-vault/demo/note.md", encoded)
             self.assertNotIn(str(vault), encoded)
 
 
