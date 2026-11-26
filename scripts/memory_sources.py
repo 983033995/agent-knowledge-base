@@ -20,8 +20,8 @@ import subprocess
 from urllib.parse import unquote, urlparse
 
 from akb import parse_frontmatter, redact_text
+from akb_schema import SOURCES
 
-SOURCES = ('qoder', 'codex', 'workbuddy', 'deepseek', 'cursor', 'antigravity')
 _CHUNK = 24000
 _MAX_LINE = 64 * 1024 * 1024
 # The public API returns a list, not an iterator. Reject an oversized result
@@ -630,7 +630,7 @@ def _memory(item):
     if (stem == 'index' or (item['source'] == 'qoder' and stem == 'memory')
             or (item['source'] == 'codex' and stem in ('memory_summary', 'raw_memories'))):
         memory_type = 'index'
-    if memory_type not in _MEMORY_TYPES:
+    if not isinstance(memory_type, str) or memory_type not in _MEMORY_TYPES:
         memory_type = 'experience'
     content = _clean(body)
     if not content:

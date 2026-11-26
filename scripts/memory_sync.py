@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import akb
+from akb_schema import INACTIVE_STATUSES, SOURCES
 from state_store import StateStore, read_json_object
 
 
 MEMORY_TYPES = {"user", "feedback", "project", "reference", "experience"}
-INACTIVE_STATUSES = {"superseded", "revoked", "conflict", "ignored"}
 
 
 def digest(value: str) -> str:
@@ -264,7 +264,7 @@ def _sync(
 ) -> dict[str, Any]:
     from memory_sources import SourceReadError, discover_sources, read_source
 
-    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"}:
+    if source not in ("all", *SOURCES):
         raise ValueError("不支持的 Agent 来源")
     if kind not in {"all", "memory", "session"}:
         raise ValueError("来源类型必须为 memory、session 或 all")
@@ -503,7 +503,7 @@ def sync_sources(
     *, source: str = "all", kind: str = "memory", home: Path | None = None,
     apply: bool = False, limit: int = 0,
 ) -> dict[str, Any]:
-    if source not in {"all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"} or kind not in {"all", "memory", "session"} or limit < 0:
+    if source not in ("all", *SOURCES) or kind not in {"all", "memory", "session"} or limit < 0:
         raise ValueError("同步来源、类型或数量无效")
     if apply:
         with _sync_lock():

@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 try:
+    import akb_schema
     import search_index
 except ImportError:  # pragma: no cover
-    from scripts import search_index  # type: ignore[no-redef]
+    from scripts import akb_schema, search_index  # type: ignore[no-redef]
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +46,9 @@ NOTE_DIRS = (
     "90-Sessions",
     "99-Archive",
 )
+PACKAGE_VERSION = akb_schema.PACKAGE_VERSION
+SOURCES = akb_schema.SOURCES
+INACTIVE_STATUSES = akb_schema.INACTIVE_STATUSES
 
 _CONFIG_CACHE: dict[str, Any] | None = None
 _CONFIG_CACHE_KEY: tuple[Any, ...] | None = None
@@ -457,28 +461,122 @@ def render_frontmatter(metadata: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_FRONTMATTER_FENCE = re.compile(r"^---[ \t]*(?:\r?\n|$)", re.MULTILINE)
+_FRONTMATTER_LIST_ITEM = re.compile(r"^([ \t]+)-(?:([ \t]+.*)|$)")
+
+
+def _frontmatter_value(raw: str) -> str:
+    """Strip YAML comments without changing quoted text or JSON values."""
+    raw_value = raw.lstrip()
+    if "#" not in raw:
+        return raw_value.rstrip()
+    flow = raw_value.startswith(("[", "{"))
+    quote = ""
+    depth = 0
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        previous = raw[index - 1] if index else " "
+        if quote:
+            if quote == '"' and char == "\\":
+                index += 1
+            elif char == quote:
+                if quote == "'" and raw[index + 1:index + 2] == "'":
+                    index += 1
+                else:
+                    quote = ""
+        elif char in "\"'" and (previous.isspace() or (depth and previous in "[{,:")):
+            quote = char
+        elif flow and char in "[{":
+            depth += 1
+        elif depth and char in "]}":
+            depth -= 1
+        elif char == "#" and index and previous.isspace() and not depth:
+            return raw[:index].strip()
+        index += 1
+    return raw_value.rstrip()
+
+
+def _decode_frontmatter_value(raw: str, *, string_only: bool = False) -> Any:
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.strip("\"'")
+    return raw if string_only and not isinstance(value, str) else value
+
+
+def _frontmatter_block(lines: list[str], start: int, indent: int, *, folded: bool) -> tuple[str, int]:
+    end = start
+    block_indent = None
+    block = []
+    while end < len(lines):
+        line = lines[end]
+        if line.strip():
+            spaces = len(line) - len(line.lstrip(" \t"))
+            if spaces <= indent or (block_indent is not None and spaces < block_indent):
+                break
+            if block_indent is None:
+                block_indent = spaces
+            block.append(line[block_indent:])
+        else:
+            block.append("")
+        end += 1
+    while block and not block[-1]:
+        block.pop()
+    if not block:
+        return "", end
+    if not folded:
+        return "\n".join(block) + "\n", end
+    parts = [block[0]]
+    for previous, line in zip(block, block[1:]):
+        if previous and line and not (previous[0].isspace() or line[0].isspace()):
+            parts.append(" ")
+        elif previous or not line:
+            parts.append("\n")
+        parts.append(line)
+    return "".join(parts) + "\n", end
+
+
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    if not text.startswith("---\n"):
+    opening = _FRONTMATTER_FENCE.match(text)
+    if opening is None:
         return {}, text
-    marker = text.find("\n---", 4)
-    if marker < 0:
+    closing_fence = _FRONTMATTER_FENCE.search(text, opening.end())
+    if closing_fence is None:
         return {}, text
-    header = text[4:marker]
-    body = text[marker + 4 :]
-    if body.startswith("\n"):
-        body = body[1:]
+    lines = text[opening.end():closing_fence.start()].splitlines()
     metadata: dict[str, Any] = {}
-    for line in header.splitlines():
-        if ":" not in line:
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if ":" not in line or line.lstrip().startswith("#"):
             continue
         key, raw = line.split(":", 1)
         key = key.strip()
-        raw = raw.strip()
-        try:
-            metadata[key] = json.loads(raw)
-        except json.JSONDecodeError:
-            metadata[key] = raw.strip("\"'")
-    return metadata, body
+        raw = _frontmatter_value(raw)
+        indent = len(line) - len(line.lstrip(" \t"))
+        if raw in ("|", ">"):
+            metadata[key], index = _frontmatter_block(lines, index, indent, folded=raw == ">")
+        elif not raw:
+            items: list[str] = []
+            next_index = index
+            while next_index < len(lines):
+                child = lines[next_index]
+                if not child.strip() or child.lstrip().startswith("#"):
+                    next_index += 1
+                    continue
+                item = _FRONTMATTER_LIST_ITEM.fullmatch(child)
+                if item is None or len(item[1]) <= indent:
+                    break
+                items.append(_decode_frontmatter_value(_frontmatter_value(item[2] or ""), string_only=True))
+                next_index += 1
+            if items:
+                index = next_index
+            metadata[key] = items if items else ""
+        else:
+            metadata[key] = _decode_frontmatter_value(raw)
+    return metadata, text[closing_fence.end():]
 
 
 def note_title(path: Path, metadata: dict[str, Any]) -> str:
@@ -596,9 +694,9 @@ def _relative_in_search_scope(relative: str, config: dict[str, Any]) -> bool:
     return _matches_directory_rule(relative, [str(item) for item in configured if str(item).strip()])
 
 
-def iter_all_notes() -> Iterable[Path]:
+def iter_all_notes(*, readonly: bool = False) -> Iterable[Path]:
     """Iterate all Vault Markdown for link validation, independent of search scope."""
-    vault = ensure_vault()
+    vault = vault_path() if readonly else ensure_vault()
     for path, _ in _walk_markdown_roots(vault, [vault], [], []):
         yield path
 
@@ -701,12 +799,12 @@ def _sync_search_index(
     return db_path, fts5
 
 
-TEST_FIXTURE_TYPES = frozenset({"test-fixture", "test_fixture"})
-VALIDATION_FIXTURE_TYPES = frozenset({"validation", *TEST_FIXTURE_TYPES})
+TEST_FIXTURE_TYPES = frozenset(akb_schema.TEST_FIXTURE_TYPES)
+VALIDATION_FIXTURE_TYPES = frozenset(akb_schema.VALIDATION_FIXTURE_TYPES)
 
 
 def _canonical_memory_type(value: Any) -> str:
-    return search_index.normalize_type_token(value)
+    return akb_schema.normalize_type_token(value)
 
 
 def _note_matches_filters(
@@ -719,9 +817,7 @@ def _note_matches_filters(
     include_sessions: bool,
     has_query: bool,
 ) -> bool:
-    if not include_inactive and str(metadata.get("status") or "active") in {
-        "superseded", "revoked", "conflict", "ignored", "pending"
-    }:
+    if not include_inactive and str(metadata.get("status") or "active") in INACTIVE_STATUSES:
         return False
     raw_types = {
         norm
@@ -729,9 +825,9 @@ def _note_matches_filters(
         if (norm := _canonical_memory_type(metadata.get(key)))
     }
     resolved_type = _canonical_memory_type(metadata.get("memory_type")) or _canonical_memory_type(metadata.get("type"))
-    fixture_type = raw_types & search_index.CANONICAL_FIXTURE_TYPES
+    fixture_type = raw_types & akb_schema.CANONICAL_FIXTURE_TYPES
     requested_type = _canonical_memory_type(memory_type)
-    if fixture_type and requested_type not in search_index.CANONICAL_FIXTURE_TYPES:
+    if fixture_type and requested_type not in akb_schema.CANONICAL_FIXTURE_TYPES:
         return False
     if not include_sessions and _canonical_memory_type(metadata.get("type")) == "session-evidence":
         return False
@@ -816,7 +912,7 @@ def _current_distilled_output(
     context_keys = ("project", "project_path", "project_key", "scope")
     if any(str(metadata.get(key) or "") != str(source_metadata.get(key) or "") for key in context_keys):
         return False
-    if not search_index.memory_type_lineage_matches(metadata.get("memory_type"), source_metadata.get("memory_type")):
+    if not akb_schema.memory_type_lineage_matches(source_metadata, metadata):
         return False
     return True
 
@@ -911,6 +1007,8 @@ def _validate_candidate_item(
     distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]],
 ) -> dict[str, Any] | None:
     metadata = item["metadata"]
+    if not include_inactive and str(metadata.get("status") or "active") in INACTIVE_STATUSES:
+        return None
     relative = item["relative"]
     path = vault / relative
     if path not in visible_paths or not _live_visible_note(path, vault):
@@ -1466,24 +1564,13 @@ def health_report(sample_limit: int = 20, *, quick: bool = False) -> dict[str, A
         return any(relative == directory or relative.startswith(f"{directory}/") for directory in long_term_directories)
 
     if quick:
-        graph: dict[str, dict[str, Any]] = {}
-        if search_cache_enabled() and vault.is_dir():
-            try:
-                db_path, _ = _sync_search_index(vault, notes)
-                graph = search_index.load_link_graph_rows(db_path, vault=vault)
-            except (sqlite3.Error, OSError, ValueError):
-                graph = {}
+        # Parse the current files. Opening even a read-only WAL index can
+        # create SQLite sidecars, and cached rows may lag behind Vault edits.
         for path in notes:
             relative = path.relative_to(vault).as_posix()
-            info = graph.get(relative)
-            if info is not None:
-                metadata = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
-                links = list(info.get("wikilinks") or [])
-                title = str(info.get("title") or path.stem.replace("-", " "))
-            else:
-                metadata, body = read_note(path)
-                links = wikilink_targets(body)
-                title = note_title(path, metadata)
+            metadata, body = read_note(path)
+            links = wikilink_targets(body)
+            title = note_title(path, metadata)
             if not metadata and is_long_term(relative, metadata):
                 missing_frontmatter.append(relative)
             if relative.startswith(current_session_directory.rstrip("/") + "/"):
@@ -1520,7 +1607,7 @@ def health_report(sample_limit: int = 20, *, quick: bool = False) -> dict[str, A
             "duplicate_titles": duplicate_titles[:maximum],
         }
 
-    all_notes = list(iter_all_notes())
+    all_notes = list(iter_all_notes(readonly=True))
     index = _note_index(all_notes)
 
     for path in notes:
@@ -1769,6 +1856,7 @@ def capture_note(
     filename: str | None = None,
     overwrite: bool = False,
     metadata_extra: dict[str, Any] | None = None,
+    include_maintenance_template: bool = True,
 ) -> Path:
     if directory is None:
         directory = knowledge_directory()
@@ -1802,15 +1890,14 @@ def capture_note(
         if cleaned:
             sections.extend(["", f"## {heading}"])
             sections.extend(f"- {value}" for value in cleaned)
-    sections.extend(
-        [
+    if include_maintenance_template:
+        sections.extend([
             "",
             "## 维护提示",
             "- 适用条件：",
             "- 验证方式：",
             "- 关联项目或会话：",
-        ]
-    )
+        ])
     config = load_config()
     configured_knowledge = str(config.get("knowledge_directory") or "")
     default_links = config.get("default_wikilinks") or []
@@ -2412,13 +2499,13 @@ def build_parser() -> argparse.ArgumentParser:
     runtime.set_defaults(func=cmd_runtime)
 
     sources = subparsers.add_parser("sources", help="只读盘点六端原生记忆与会话文件")
-    sources.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"), default="all")
+    sources.add_argument("--source", choices=("all", *SOURCES), default="all")
     sources.add_argument("--kind", choices=("all", "memory", "session"), default="all")
     sources.add_argument("--paths", action="store_true")
     sources.set_defaults(func=cmd_sources)
 
     sync = subparsers.add_parser("sync", help="本地增量同步；默认仅预览，不调用模型")
-    sync.add_argument("--source", choices=("all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"), default="all")
+    sync.add_argument("--source", choices=("all", *SOURCES), default="all")
     sync.add_argument("--kind", choices=("all", "memory", "session"), default="memory")
     sync.add_argument("--limit", type=int, default=0)
     sync.add_argument("--apply", action="store_true")
