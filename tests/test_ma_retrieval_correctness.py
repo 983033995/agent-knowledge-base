@@ -153,7 +153,7 @@ class RetrievalCorrectnessTests(unittest.TestCase):
         self.assertEqual([row["path"] for row in infix_rows], [row["path"] for row in uncached_infix])
 
     def test_candidate_starvation_default_2000_limit_with_2001_stale_notes(self) -> None:
-        area = self.vault / akb.knowledge_directory()
+        area = akb.vault_path() / akb.knowledge_directory()
         area.mkdir(parents=True, exist_ok=True)
         valid = self.note("valid-survivor.md", "massivestarvationtoken", title="Survivor")
         os.utime(valid, (1, 1))
@@ -343,9 +343,18 @@ class RetrievalCorrectnessTests(unittest.TestCase):
             self.assertEqual(audit["generated"]["lineage"].get("current"), 1)
             self.assertEqual(audit["effective"]["generated_default_visible"], 1)
 
-        # Source memory_type in {validation, test_fixture, " TEST_FIXTURE "} with output missing memory_type -> blocked.
-        for fixture_type in ("validation", "test_fixture", " TEST_FIXTURE "):
+        # Source memory_type in {validation, test_fixture, ASCII/Unicode padded} with output missing memory_type -> blocked.
+        for fixture_type in (
+            "validation",
+            "test_fixture",
+            " TEST_FIXTURE ",
+            "\u3000validation\u3000",
+            '"\u3000validation\u3000"',
+            "\u00a0TEST_FIXTURE\u00a0",
+        ):
             akb.update_note_metadata(source, {"memory_type": fixture_type}, expected_input_hash=body_hash)
+            output_meta, _ = akb.read_note(output)
+            self.assertFalse(akb._current_distilled_output(output, output_meta))
             for cache_flag in ("1", "0"):
                 with self.subTest(source_type=fixture_type, cache=cache_flag), patch.dict(
                     os.environ, {"AKB_SEARCH_CACHE": cache_flag},
@@ -355,6 +364,7 @@ class RetrievalCorrectnessTests(unittest.TestCase):
                         [],
                     )
             audit = knowledge_audit.audit_report()
+            self.assertNotIn("current", audit["generated"]["lineage"])
             self.assertEqual(audit["generated"]["lineage"].get("stale_source_memory_type"), 1)
             self.assertEqual(audit["effective"]["generated_default_visible"], 0)
 
@@ -463,6 +473,170 @@ class RetrievalCorrectnessTests(unittest.TestCase):
         audit = knowledge_audit.audit_report()
         self.assertEqual(audit["effective"]["validation_or_fixture_notes"], 9)
         self.assertEqual(audit["effective"]["eligible_for_default_retrieval"], 1)
+
+    def test_unicode_whitespace_and_quote_wrapped_fixture_tokens_excluded_everywhere(self) -> None:
+        self.assertEqual(search_index.normalize_type_token(None), "")
+        self.assertEqual(search_index.normalize_type_token(True), "")
+        self.assertEqual(search_index.normalize_type_token("\u00a0\u3000"), "")
+        self.assertEqual(search_index.normalize_type_token('"\u00a0TEST_FIXTURE\u00a0"'), "test-fixture")
+        self.assertEqual(search_index.normalize_type_token("'\u3000validation\u3000'"), "validation")
+        self.assertEqual(search_index.normalize_type_token('"\u00a0test_fixture'), "test-fixture")
+        self.assertEqual(search_index.normalize_type_token("\u3000Validation'"), "validation")
+        self.assertEqual(
+            search_index.normalize_type_token(" \u3000'\"\u00a0TEST_FIXTURE\u3000\"'\u00a0 "),
+            "test-fixture",
+        )
+        # Bounded at 3 quote-stripping iterations when 4 alternating layers are nested.
+        nested_four = '"\u00a0\'\u00a0"\u00a0\'\u00a0test_fixture\u00a0\'\u00a0"\u00a0\'\u00a0"'
+        self.assertEqual(search_index.normalize_type_token(nested_four), "'\u00a0test-fixture\u00a0'")
+
+        nbsp_fixture = self.note(
+            "nbsp-fixture.md",
+            "unicodespacemarker xunicodespaceembed",
+            type="\u00a0TEST_FIXTURE\u00a0",
+        )
+        ideo_validation = self.note(
+            "ideo-validation.md",
+            "unicodespacemarker xunicodespaceembed",
+            type="\u3000validation\u3000",
+        )
+        mem_ideo_validation = self.note(
+            "mem-ideo-validation.md",
+            "unicodespacemarker xunicodespaceembed",
+            type="knowledge",
+            memory_type="\u3000VALIDATION\u3000",
+        )
+        area = akb.vault_path() / akb.knowledge_directory()
+        raw_single_nbsp = area / "raw-single-nbsp.md"
+        raw_single_nbsp.write_text(
+            "---\n"
+            "title: Raw Single NBSP\n"
+            "type: '\u00a0TEST_FIXTURE\u00a0'\n"
+            "---\n"
+            "unicodespacemarker xunicodespaceembed\n",
+            encoding="utf-8",
+        )
+        raw_single_ideo = area / "raw-single-ideo.md"
+        raw_single_ideo.write_text(
+            "---\n"
+            "title: Raw Single Ideo\n"
+            "type: '\u3000validation\u3000'\n"
+            "---\n"
+            "unicodespacemarker xunicodespaceembed\n",
+            encoding="utf-8",
+        )
+        raw_unpaired = area / "raw-unpaired-quote.md"
+        raw_unpaired.write_text(
+            "---\n"
+            "title: Raw Unpaired Quote\n"
+            'type: " \'\u00a0test_fixture\u3000"\n'
+            "---\n"
+            "unicodespacemarker xunicodespaceembed\n",
+            encoding="utf-8",
+        )
+        ordinary = self.note(
+            "ordinary-unicode-check.md",
+            "unicodespacemarker xunicodespaceembed",
+            type="knowledge",
+        )
+
+        expected_test_fixtures = {nbsp_fixture, raw_single_nbsp, raw_unpaired}
+        expected_validations = {ideo_validation, mem_ideo_validation, raw_single_ideo}
+
+        for cache_flag in ("1", "0"):
+            with self.subTest(cache=cache_flag), patch.dict(os.environ, {"AKB_SEARCH_CACHE": cache_flag}):
+                for query in ("unicodespacemarker", "unicodespaceembed"):
+                    self.assertEqual([row["path"] for row in akb.search_notes(query)], [ordinary])
+                    self.assertEqual(
+                        [row["path"] for row in akb.search_notes(query, include_inactive=True)],
+                        [ordinary],
+                    )
+                self.assertEqual(
+                    {row["path"] for row in akb.search_notes("unicodespacemarker", memory_type="test-fixture")},
+                    expected_test_fixtures,
+                )
+                self.assertEqual(
+                    {
+                        row["path"]
+                        for row in akb.search_notes("unicodespacemarker", memory_type='"\u00a0TEST_FIXTURE\u00a0"')
+                    },
+                    expected_test_fixtures,
+                )
+                self.assertEqual(
+                    {row["path"] for row in akb.search_notes("unicodespacemarker", memory_type="validation")},
+                    expected_validations,
+                )
+                self.assertEqual(
+                    {
+                        row["path"]
+                        for row in akb.search_notes("unicodespacemarker", memory_type="\u3000validation\u3000")
+                    },
+                    expected_validations,
+                )
+
+        audit = knowledge_audit.audit_report()
+        self.assertEqual(audit["effective"]["validation_or_fixture_notes"], 6)
+        self.assertEqual(audit["effective"]["eligible_for_default_retrieval"], 1)
+
+        # Also verify raw YAML single-quoted fullwidth-space validation on source blocks legacy output lacking memory_type.
+        source_body = "全角空格包裹来源类型会话"
+        body_hash = hashlib.sha256(source_body.strip().encode("utf-8")).hexdigest()
+        source_meta_for_hash = {
+            "title": "全角验证会话",
+            "type": "session-evidence",
+            "status": "distilled",
+            "project": "akb-ideo",
+            "project_path": "/workspace/akb-ideo",
+            "project_key": "/workspace/akb-ideo",
+            "scope": "project",
+            "distilled_input_hash": body_hash,
+        }
+        ctx_hash = distiller.input_context_hash(source_meta_for_hash)
+        distilled_out = self.note(
+            "distilled-ideo-source.md",
+            "全角来源血缘词条",
+            source="gemini-distiller",
+            managed_by="akb-distiller",
+            project="akb-ideo",
+            project_path="/workspace/akb-ideo",
+            project_key="/workspace/akb-ideo",
+            scope="project",
+            source_session=f"{akb.session_directory()}/ideo-source.md",
+            source_input_hash=body_hash,
+            source_context_hash=ctx_hash,
+        )
+        out_rel = distilled_out.relative_to(akb.vault_path()).as_posix()
+        sessions_dir = akb.vault_path() / akb.session_directory()
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        (sessions_dir / "ideo-source.md").write_text(
+            "---\n"
+            "title: 全角验证会话\n"
+            "type: session-evidence\n"
+            "status: distilled\n"
+            "project: akb-ideo\n"
+            "project_path: /workspace/akb-ideo\n"
+            "project_key: /workspace/akb-ideo\n"
+            "scope: project\n"
+            "memory_type: '\u3000validation\u3000'\n"
+            f"distilled_input_hash: {body_hash}\n"
+            f"distilled_paths: {json.dumps([out_rel])}\n"
+            "---\n"
+            f"{source_body}\n",
+            encoding="utf-8",
+        )
+
+        out_meta, _ = akb.read_note(distilled_out)
+        self.assertFalse(akb._current_distilled_output(distilled_out, out_meta))
+        for cache_flag in ("1", "0"):
+            with self.subTest(lineage_cache=cache_flag), patch.dict(os.environ, {"AKB_SEARCH_CACHE": cache_flag}):
+                self.assertEqual(
+                    akb.search_notes("全角来源血缘词条", project="/workspace/akb-ideo"),
+                    [],
+                )
+        audit_lineage = knowledge_audit.audit_report()
+        self.assertEqual(audit_lineage["generated"]["lineage"], {"stale_source_memory_type": 1})
+        self.assertEqual(audit_lineage["effective"]["generated_default_visible"], 0)
+        self.assertEqual(audit_lineage["effective"]["generated_default_excluded"], 1)
 
 
 if __name__ == "__main__":

@@ -23,10 +23,16 @@ _DISABLE_CJK_FRAGMENTS = False
 
 
 def normalize_type_token(value: Any) -> str:
-    """Normalize type/memory_type: strip quotes & whitespace, lowercase, '_' -> '-'."""
+    """Normalize type/memory_type: strip Unicode whitespace & quotes, casefold, '_' -> '-'."""
     if value is None or isinstance(value, bool):
         return ""
-    return str(value).strip("\"' \t\r\n").casefold().replace("_", "-")
+    token = str(value).strip()
+    for _ in range(3):
+        stripped = token.strip("\"'").strip()
+        if stripped == token:
+            break
+        token = stripped
+    return token.casefold().replace("_", "-")
 
 
 def memory_type_lineage_matches(output_memory_type: Any, source_memory_type: Any) -> bool:
