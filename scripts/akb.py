@@ -676,6 +676,13 @@ def _iter_note_entries(
     yield from _walk_markdown_roots(vault, _minimal_directory_roots(vault, configured), excluded, included)
 
 
+def iter_scoped_notes(
+    vault: Path, config: dict[str, Any], directories: Iterable[str] | None = None,
+) -> Iterable[tuple[Path, os.stat_result]]:
+    """Enumerate Markdown entries within the configured search scope."""
+    return _iter_note_entries(vault, config, directories)
+
+
 def iter_notes(*, readonly: bool = False, directories: Iterable[str] | None = None) -> Iterable[Path]:
     vault = vault_path() if readonly else ensure_vault()
     filters = [str(item) for item in directories if str(item).strip()] if directories else None
@@ -970,6 +977,17 @@ def search_notes(
         if config.get("vault_path_source") == "config":
             raise RuntimeError(f"Obsidian Vault 不存在：{vault}；请检查 vault_path 或打开 Obsidian Vault")
         return []
+    hook_fast_recall = os.environ.get("AKB_HOOK_FAST_RECALL") == "1"
+    if hook_fast_recall:
+        # Gate on the cold index before walking the Vault tree so a hook never
+        # enumerates or reads Markdown just to discover it must warm up.
+        try:
+            search_index.fast_recall_preflight(vault, search_index_path())
+        except search_index.SearchIndexUnavailableError:
+            return []
+        if not search_cache_enabled():
+            # A hook never falls back to scanning Markdown, even with the cache off.
+            return []
     prefixes = (
         configured_directory_from(config, "patterns_directory").rstrip("/") + "/",
         configured_directory_from(config, "knowledge_directory").rstrip("/") + "/",
@@ -977,7 +995,7 @@ def search_notes(
         configured_directory_from(config, "session_directory").rstrip("/") + "/",
     )
     dir_filter = [str(d) for d in directories if str(d).strip()] if directories else None
-    entries = dict(_iter_note_entries(vault, config, dir_filter))
+    entries = dict(iter_scoped_notes(vault, config, dir_filter))
     target_limit = max(1, min(limit, 50))
     has_query = bool(parsed_query["raw"])
     supplement = include_user_overview and bool(project_lower) and not has_query and not include_inactive
@@ -1010,10 +1028,12 @@ def search_notes(
             results = indexed_rows()
             return results + indexed_rows(user_overview_only=True) if supplement else results
         except (search_index.SearchIndexUnavailableError, search_index.IndexUnavailable):
-            if os.environ.get("AKB_HOOK_FAST_RECALL") == "1":
+            if hook_fast_recall:
                 return []
         except (sqlite3.Error, OSError, ValueError):
-            pass
+            if hook_fast_recall:
+                os.environ["AKB_INDEX_NEEDS_WARMUP"] = "1"
+                return []
 
     candidates: list[dict[str, Any]] = []
     overviews: list[dict[str, Any]] = []

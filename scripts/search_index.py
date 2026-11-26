@@ -841,6 +841,29 @@ def _fast_recall_existing(db_path: Path, vault: Path) -> tuple[Path, bool] | Non
     return None
 
 
+def fast_recall_preflight(vault: Path, base_index_path: Path) -> tuple[Path, bool]:
+    """Read-only cold-index gate for hook fast recall, before any Vault walk.
+
+    Returns ``(db_path, fts5)`` when an on-disk index at the current schema
+    version belongs to ``vault``. Otherwise sets ``AKB_INDEX_NEEDS_WARMUP`` and
+    raises ``SearchIndexUnavailableError`` without enumerating or reading any
+    Vault Markdown.
+    """
+    db_path = search_index_db_path(base_index_path).absolute()
+    try:
+        if not db_path.is_file():
+            _require_index_warmup()
+        probed = _probe_fast_index(db_path)
+    except SearchIndexUnavailableError:
+        raise
+    except (IndexUnavailable, sqlite3.Error, OSError, ValueError):
+        _require_index_warmup()
+    if probed is None or probed[0] != INDEX_SCHEMA_VERSION or not probed[1] or probed[3] != str(vault):
+        _require_index_warmup()
+    assert probed is not None
+    return db_path, probed[2]
+
+
 def _readonly_fast_index(db_path: Path) -> tuple[Path, bool]:
     probed = _probe_fast_index(db_path)
     if probed is None or probed[0] != INDEX_SCHEMA_VERSION or not probed[1]:
@@ -1087,7 +1110,15 @@ def _read_index(db_path: Path) -> Iterator[sqlite3.Connection | None]:
         except FileNotFoundError:
             pass  # First open or an index written by the previous version.
         if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if os.environ.get("AKB_HOOK_FAST_RECALL") != "1":
+                    raise
+                # A hook reads an already published index; a held writer lock must
+                # not turn a readable read-only snapshot into a warmup request.
+                os.close(fd)
+                fd = None
         conn = _open_index_db(db_path, writable=False)
         yield conn
     except sqlite3.DatabaseError as exc:
