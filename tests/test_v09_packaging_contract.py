@@ -30,6 +30,18 @@ def windows_leak() -> str:
     return "C:" + BACKSLASH + "Users" + BACKSLASH + "alice" + BACKSLASH + "note.md"
 
 
+def uppercase_drive_leak() -> str:
+    return "Z:" + BACKSLASH + "build" + BACKSLASH + "project.txt"
+
+
+def lowercase_drive_leak() -> str:
+    return "d:" + BACKSLASH + "data" + BACKSLASH + "project.txt"
+
+
+def cjk_volume_leak() -> str:
+    return "/" + "Volumes/" + "资料盘" + "/project.txt"
+
+
 
 class VersionSourceTests(unittest.TestCase):
     """The three declarations must agree with each other, never a literal."""
@@ -197,6 +209,42 @@ class PackagingConfigTests(unittest.TestCase):
         (self.root / "MANIFEST.in").write_text("exclude config.json\n", encoding="utf-8")
         self.assertIsNone(check_distribution.check_packaging_config(self.root))
 
+    def test_graft_after_prune_reintroduces_the_directory(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "vault" / "note.md").write_text("secret\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\ngraft vault\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault/"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_include_inside_pruned_directory_reintroduces_it(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\ninclude vault/note.md\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault/"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_recursive_include_after_prune_reintroduces_the_directory(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "recursive-exclude vault *\nrecursive-include vault *\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault/"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_later_prune_wins_over_earlier_graft(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "graft vault\nprune vault\n", encoding="utf-8",
+        )
+        self.assertIsNone(check_distribution.check_packaging_config(self.root))
+
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))
 
@@ -223,11 +271,29 @@ class ArtifactTests(unittest.TestCase):
     def write_sdist(self, members: "dict") -> Path:
         sdist = self.root / "dist" / "demo_package-1.0.0.tar.gz"
         with tarfile.open(str(sdist), "w:gz") as archive:
-            for name, payload in members.items():
-                data = payload.encode("utf-8") if isinstance(payload, str) else payload
+            if "demo_package-1.0.0/README.md" not in members:
+                payload = b"safe\n"
+                info = tarfile.TarInfo("demo_package-1.0.0/README.md")
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+            for name, member in members.items():
+                data = member.encode("utf-8") if isinstance(member, str) else member
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
+        return sdist
+
+    def write_symlink_sdist(self, name: str, linkname: str) -> Path:
+        sdist = self.root / "dist" / "demo_package-1.0.0.tar.gz"
+        with tarfile.open(str(sdist), "w:gz") as archive:
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.SYMTYPE
+            link.linkname = linkname
+            archive.addfile(link)
+            payload = b"safe\n"
+            info = tarfile.TarInfo("demo_package-1.0.0/README.md")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
         return sdist
 
     def test_wheel_rejects_runtime_state_and_private_config(self) -> None:
@@ -281,14 +347,49 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "绝对路径成员名"):
             check_distribution.assert_artifact_clean(sdist)
 
+    def test_directory_entries_are_checked(self) -> None:
+        wheel = self.write_wheel(extra={posix_leak().rsplit("/", 1)[0] + "/": ""})
+        with self.assertRaisesRegex(ValueError, "绝对路径成员名"):
+            check_distribution.assert_artifact_clean(wheel)
+
+    def test_symlink_members_are_checked(self) -> None:
+        linked = self.write_symlink_sdist("demo_package-1.0.0/link", posix_leak())
+        with self.assertRaisesRegex(ValueError, "符号链接目标"):
+            check_distribution.assert_artifact_clean(linked)
+        linked.unlink()
+
+        named = self.write_symlink_sdist(posix_leak(), "note.md")
+        with self.assertRaisesRegex(ValueError, "绝对路径成员名"):
+            check_distribution.assert_artifact_clean(named)
+
+    def test_windows_drives_and_non_ascii_segments_are_rejected(self) -> None:
+        for label, leak in (
+            ("uppercase-drive", uppercase_drive_leak()),
+            ("lowercase-drive", lowercase_drive_leak()),
+            ("cjk-volume", cjk_volume_leak()),
+        ):
+            with self.subTest(label=label, kind="wheel"):
+                wheel = self.write_wheel(extra={"akb_runtime/notes.log": "head\n" + leak + "\n"})
+                with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+                    check_distribution.assert_artifact_clean(wheel)
+                wheel.unlink()
+            with self.subTest(label=label, kind="sdist"):
+                sdist = self.write_sdist({"demo_package-1.0.0/notes.log": "head\n" + leak + "\n"})
+                with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+                    check_distribution.assert_artifact_clean(sdist)
+                sdist.unlink()
+
     def test_text_larger_than_one_mebibyte_is_fully_scanned(self) -> None:
         filler = "safe line\n" * (1024 * 1024 // 10 + 500)
         lowercase_windows = "c:" + BACKSLASH + "Users" + BACKSLASH + "alice" + BACKSLASH + "note.md"
         for label, leak in (
             ("posix", posix_leak()),
             ("volumes", volumes_leak()),
+            ("cjk-volume", cjk_volume_leak()),
             ("windows", windows_leak()),
             ("windows-lowercase", lowercase_windows),
+            ("uppercase-drive", uppercase_drive_leak()),
+            ("lowercase-drive", lowercase_drive_leak()),
         ):
             with self.subTest(label=label, kind="wheel"):
                 wheel = self.write_wheel(extra={"akb_runtime/big.log": filler + leak + "\n"})
@@ -297,7 +398,6 @@ class ArtifactTests(unittest.TestCase):
                 wheel.unlink()
             with self.subTest(label=label, kind="sdist"):
                 sdist = self.write_sdist({
-                    "demo_package-1.0.0/README.md": "safe\n",
                     "demo_package-1.0.0/big.log": filler + leak + "\n",
                 })
                 with self.assertRaisesRegex(ValueError, "泄露本机路径"):
@@ -306,9 +406,22 @@ class ArtifactTests(unittest.TestCase):
 
     def test_leak_straddling_a_scan_chunk_boundary_is_detected(self) -> None:
         boundary = check_distribution.SCAN_CHUNK_BYTES
-        prefix = "a\n" * (boundary // 2)
-        payload = prefix + posix_leak()
-        self.assertGreater(len(payload), boundary)
+        marker = "/" + "Volumes/disk/private.txt"
+        payload = "a" * (boundary - 4) + marker
+        start = payload.index(marker)
+        self.assertLess(start, boundary)
+        self.assertGreater(start + len(marker), boundary)
+        wheel = self.write_wheel(extra={"akb_runtime/boundary.log": payload})
+        with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+            check_distribution.assert_artifact_clean(wheel)
+
+    def test_windows_leak_straddling_a_scan_chunk_boundary_is_detected(self) -> None:
+        boundary = check_distribution.SCAN_CHUNK_BYTES
+        marker = "C:" + BACKSLASH + "Users" + BACKSLASH + "alice"
+        payload = "a" * (boundary - 3) + "\n" + marker
+        start = payload.index(marker)
+        self.assertLess(start, boundary)
+        self.assertGreater(start + len(marker), boundary)
         wheel = self.write_wheel(extra={"akb_runtime/boundary.log": payload})
         with self.assertRaisesRegex(ValueError, "泄露本机路径"):
             check_distribution.assert_artifact_clean(wheel)

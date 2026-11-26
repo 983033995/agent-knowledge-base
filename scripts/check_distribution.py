@@ -48,15 +48,23 @@ FORBIDDEN_SUFFIXES = (
 
 # Absolute local paths that must never be baked into a published artifact.
 # Byte patterns keep the scan independent of decoding and streaming chunk size.
-# The Windows form needs a common drive letter plus a nested component, so
-# source escapes such as "s:\s*$" or "r:\nCorrection\" are not flagged.
+# Segments accept non-ASCII bytes, so translated mount or account names are
+# still caught. Windows forms need a word boundary and a nested component so
+# source escapes such as "s:\\s*$" or "ERROR:\\nRetry" are not flagged.
+# Roots are assembled from parts so this module never contains a literal
+# absolute path that would flag its own wheel.
+POSIX_SEGMENT = rb"[^\x00\r\n\t /\\]+"
+_USER_ROOT = b"/" + b"Users" + b"/"
+_VOLUME_ROOT = b"/" + b"Volumes" + b"/"
+_HOME_ROOT = b"/" + b"home" + b"/"
 PRIVATE_PATH_PATTERNS = (
-    re.compile(rb"/Users/[A-Za-z0-9._-]+"),
-    re.compile(rb"/Volumes/[A-Za-z0-9._-]+"),
-    re.compile(rb"/home/[A-Za-z0-9._-]+"),
-    re.compile(rb"[C-G]:\\+[A-Za-z0-9._-]{2,}\\+"),
+    re.compile(_USER_ROOT + POSIX_SEGMENT),
+    re.compile(_VOLUME_ROOT + POSIX_SEGMENT),
+    re.compile(_HOME_ROOT + POSIX_SEGMENT),
+    re.compile(rb'(?<![A-Za-z0-9_])[A-Z]:\\+(?:[^\x00\r\n\\/:*?"<>|]+\\)+'),
     re.compile(
-        rb"[A-Za-z]:\\+(?i:users|windows|program files|appdata|documents|desktop|temp)\\+"
+        rb"(?<![A-Za-z0-9_])[A-Za-z]:\\+"
+        rb"(?i:users|windows|program files|appdata|documents|desktop|temp|data|work|repo|code)\\+"
     ),
 )
 
@@ -142,34 +150,62 @@ def assert_root_version_matches(root: Path = ROOT) -> None:
 
 
 def _manifest_rules(root: Path) -> "tuple":
-    """Return (directories fully excluded, single files excluded).
+    """Return (directories excluded, files excluded, directories re-included).
 
-    ``exclude vault`` removes only the entry named ``vault`` and leaves
-    ``vault/note.md`` in the FileList, so a directory counts as excluded only
-    with ``recursive-exclude <dir> *`` or ``prune <dir>``.
+    MANIFEST.in commands apply in file order, so a later ``graft`` or
+    ``include <dir>/...`` undoes an earlier ``prune`` or
+    ``recursive-exclude <dir> *``. ``exclude vault`` only removes the entry
+    named ``vault`` and never counts as covering ``vault/note.md``.
     """
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
         raise ValueError("缺少 MANIFEST.in")
-    directories = set()
-    files = set()
+    excluded_dirs = set()
+    included_dirs = set()
+    excluded_files = set()
+    included_files = set()
+
+    def _reinclude_dir(name: str) -> None:
+        excluded_dirs.discard(name)
+        included_dirs.add(name)
+
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        tokens = line.split()
+        tokens = [token.strip("'\"") for token in line.split()]
         command = tokens[0].casefold()
-        if command == "prune" and len(tokens) > 1:
-            directories.add(tokens[1].strip("'\"").rstrip("/"))
-        elif command == "recursive-exclude" and len(tokens) > 2:
-            name = tokens[1].strip("'\"").rstrip("/")
-            patterns = [token.strip("'\"") for token in tokens[2:]]
+        arguments = tokens[1:]
+        if command == "prune" and arguments:
+            name = arguments[0].rstrip("/")
+            excluded_dirs.add(name)
+            included_dirs.discard(name)
+        elif command.endswith("-exclude") and len(arguments) > 1:
+            name = arguments[0].rstrip("/")
+            patterns = arguments[1:]
             if "*" in patterns:
-                directories.add(name)
-        elif command in {"exclude", "global-exclude"}:
-            for token in tokens[1:]:
-                files.add(token.strip("'\"").rstrip("/"))
-    return directories, files
+                excluded_dirs.add(name)
+                included_dirs.discard(name)
+        elif command.endswith("-include") and len(arguments) > 1 and "*" in arguments[1:]:
+            _reinclude_dir(arguments[0].rstrip("/"))
+        elif command == "graft" and arguments:
+            _reinclude_dir(arguments[0].rstrip("/"))
+        elif command == "exclude" or command == "global-exclude":
+            excluded_files.update(argument.rstrip("/") for argument in arguments)
+            included_files.difference_update(arguments)
+        elif command == "include":
+            for argument in arguments:
+                target = argument.rstrip("/")
+                if "/" in target:
+                    _reinclude_dir(target.split("/", 1)[0])
+                else:
+                    included_files.add(target)
+                    excluded_files.discard(target)
+
+    directories = excluded_dirs.difference(included_dirs)
+    reintroduced = excluded_dirs.intersection(included_dirs)
+    files = excluded_files.difference(included_files)
+    return directories, files, reintroduced
 
 
 def check_packaging_config(root: Path = ROOT) -> None:
@@ -181,10 +217,14 @@ def check_packaging_config(root: Path = ROOT) -> None:
     if not re.search(r"(?m)^include-package-data\s*=\s*false\s*$", text):
         raise ValueError("pyproject.toml 必须设置 include-package-data = false")
 
-    directories, files = _manifest_rules(root)
+    directories, files, reintroduced = _manifest_rules(root)
     missing = []
     for name in MANIFEST_EXCLUDED_DIRECTORIES:
-        if (Path(root) / name).exists() and name not in directories:
+        if not (Path(root) / name).exists():
+            continue
+        if name in reintroduced:
+            missing.append(name + "/ (先排除后又被 graft/include 重新纳入)")
+        elif name not in directories:
             missing.append(name + "/")
     for name in sorted(FORBIDDEN_NAMES):
         if (Path(root) / name).exists() and name not in files:
@@ -215,19 +255,19 @@ def _is_zip(path: Path) -> bool:
     return _is_wheel(path) or zipfile.is_zipfile(str(path))
 
 
-def _archive_names(path: Path) -> "list":
-    names = []
+def _archive_entries(path: Path) -> "list":
+    """Return (member name, link target) for every entry, directories included."""
+    entries = []
     if _is_zip(path):
         with zipfile.ZipFile(str(path)) as archive:
             for info in archive.infolist():
-                if not info.is_dir():
-                    names.append(info.filename)
-        return names
+                entries.append((info.filename, None))
+        return entries
     with tarfile.open(str(path), "r:*") as archive:
         for member in archive.getmembers():
-            if member.isfile():
-                names.append(member.name)
-    return names
+            link = member.linkname if (member.issym() or member.islnk()) else None
+            entries.append((member.name, link))
+    return entries
 
 
 def _stream_leak(handle) -> "object":
@@ -309,11 +349,16 @@ def artifact_violations(path: Path) -> "list":
     """Return a deterministic list of private-data violations in one artifact."""
     kind = "wheel" if _is_wheel(path) else "sdist"
     violations = []
-    names = _archive_names(path)
-    for name in names:
+    entries = _archive_entries(path)
+    names = [name for name, _link in entries]
+    for name, link in entries:
         reason = _forbidden_reason(name, kind)
         if reason is not None:
             violations.append("%s (%s)" % (name, reason))
+        if link is not None:
+            link_reason = _member_name_reason(link)
+            if link_reason is not None:
+                violations.append("%s (符号链接目标 %s)" % (name, link_reason))
     for name, leak in _content_leaks(path):
         violations.append("%s (泄露本机路径: %s)" % (name, leak))
     if kind == "wheel":
