@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import threading
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -60,9 +62,18 @@ DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 class DistillerError(RuntimeError):
     """提炼过程中的可预期错误。"""
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        status_code: int | None = None,
+        stage: str = "",
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.status_code = status_code
+        self.stage = stage
 
 
 TRANSIENT_ERROR_MARKERS = (
@@ -188,18 +199,33 @@ def _log_file_is_safe(log_path: Path) -> bool:
         return False
 
 
+def _tighten_file_permissions(path: Path) -> None:
+    try:
+        if path.is_symlink():
+            return
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if st.st_uid == os.getuid():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def _rotate_log_unlocked(log_path: Path, max_bytes: int) -> None:
     try:
         if not log_path.exists() or log_path.is_symlink() or log_path.stat().st_size < max_bytes:
             return
     except OSError:
         return
+    _tighten_file_permissions(log_path)
     second = log_path.with_name(log_path.name + ".2")
     first = log_path.with_name(log_path.name + ".1")
     try:
         if first.is_symlink() or second.is_symlink():
             return
         if first.exists():
+            _tighten_file_permissions(first)
             os.replace(first, second)
         os.replace(log_path, first)
     except OSError:
@@ -210,7 +236,7 @@ def _open_log_lock(lock_path: Path) -> int:
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    return os.open(str(lock_path), flags, 0o644)
+    return os.open(str(lock_path), flags, 0o600)
 
 
 def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
@@ -222,6 +248,7 @@ def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
             fd = _open_log_lock(lock_path)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
+                _tighten_file_permissions(log_path)
                 _rotate_log_unlocked(log_path, max_bytes)
             finally:
                 try:
@@ -247,11 +274,17 @@ def log_line(settings: dict[str, Any], message: str) -> None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 if not _log_file_is_safe(log_path):
                     return
+                _tighten_file_permissions(log_path)
                 _rotate_log_unlocked(log_path, _log_max_bytes())
                 if log_path.is_symlink():
                     return
-                with log_path.open("a", encoding="utf-8") as handle:
+                flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                log_fd = os.open(str(log_path), flags, 0o600)
+                with os.fdopen(log_fd, "w", encoding="utf-8") as handle:
                     handle.write(line)
+                _tighten_file_permissions(log_path)
             finally:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -578,9 +611,15 @@ def backoff_seconds(attempts: int) -> float:
     return float(BACKOFF_SECONDS[index])
 
 
+TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
 def is_transient_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code in TRANSIENT_HTTP_STATUS_CODES
     text = str(exc).lower()
-    if re.search(r"http (?:429|5\d\d)", text):
+    if re.search(r"http (?:408|429|5\d\d)", text):
         return True
     return any(marker in text for marker in TRANSIENT_ERROR_MARKERS)
 
@@ -619,43 +658,99 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_WORKER_GUARD_LOCAL = threading.local()
+
+
+@contextmanager
+def _worker_lock_guard(lock_path: Path):
+    guard_path = lock_path.with_name(lock_path.name + ".guard")
+    key = str(guard_path.resolve()) if guard_path.parent.exists() else str(guard_path)
+    held = getattr(_WORKER_GUARD_LOCAL, "held", None)
+    if held is None:
+        held = set()
+        _WORKER_GUARD_LOCAL.held = held
+    if key in held:
+        yield
+        return
+    with _process_log_lock(guard_path):
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(guard_path), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _tighten_file_permissions(guard_path)
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def acquire_worker_lock(lock_path: Path) -> bool:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     reclaim = stale_lock_reclaim_enabled()
-    for _ in range(3):
-        try:
-            descriptor = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                payload = json.dumps({"pid": os.getpid(), "started_at": iso_now()}, ensure_ascii=False)
-                os.write(descriptor, payload.encode("utf-8"))
-            finally:
-                os.close(descriptor)
-            return True
-        except FileExistsError:
-            if not reclaim:
-                return False
-            existing_pid = _lock_pid(lock_path)
-            try:
-                if existing_pid is None:
-                    # The creator may still be writing the PID after O_EXCL.
-                    if time.time() - lock_path.stat().st_mtime <= 60:
+    try:
+        if lock_path.parent.is_symlink() or lock_path.is_symlink():
+            return False
+        with _worker_lock_guard(lock_path):
+            for _ in range(3):
+                try:
+                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    descriptor = os.open(str(lock_path), flags, 0o600)
+                    try:
+                        payload = json.dumps({"pid": os.getpid(), "started_at": iso_now()}, ensure_ascii=False)
+                        os.write(descriptor, payload.encode("utf-8"))
+                    finally:
+                        os.close(descriptor)
+                    return True
+                except FileExistsError:
+                    if not reclaim:
                         return False
-                elif _pid_alive(existing_pid):
-                    return False
-                lock_path.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
+                    try:
+                        before_stat = lock_path.lstat()
+                        if stat.S_ISLNK(before_stat.st_mode):
+                            return False
+                        existing_pid = _lock_pid(lock_path)
+                        if existing_pid is None:
+                            # The creator may still be writing the PID after O_EXCL.
+                            if time.time() - before_stat.st_mtime <= 60:
+                                return False
+                        elif _pid_alive(existing_pid):
+                            return False
+                        after_stat = lock_path.lstat()
+                        if (
+                            after_stat.st_ino != before_stat.st_ino
+                            or after_stat.st_mtime_ns != before_stat.st_mtime_ns
+                            or after_stat.st_size != before_stat.st_size
+                        ):
+                            continue
+                        lock_path.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+    except OSError:
+        return False
     return False
 
 
 def _release_worker_lock(lock_path: Path) -> None:
-    if _lock_pid(lock_path) == os.getpid():
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+    if not lock_path.exists() and not lock_path.is_symlink():
+        return
+    try:
+        with _worker_lock_guard(lock_path):
+            if _lock_pid(lock_path) == os.getpid():
+                lock_path.unlink()
+    except OSError:
+        pass
 
 
 def _open_worker_output(state_dir: Path):
@@ -667,13 +762,14 @@ def _open_worker_output(state_dir: Path):
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        descriptor = os.open(str(log_path), flags, 0o644)
+        descriptor = os.open(str(log_path), flags, 0o600)
     except OSError:
         return None
     try:
         if log_path.is_symlink():
             os.close(descriptor)
             return None
+        _tighten_file_permissions(log_path)
         return os.fdopen(descriptor, "ab", closefd=True)
     except OSError:
         os.close(descriptor)
@@ -1150,13 +1246,18 @@ def request_model(
         except HTTPError as exc:
             detail, retry_after = _extract_http_error_detail(exc)
             message = f"CLIProxyAPI 返回 HTTP {exc.code}：{detail}" if detail else f"CLIProxyAPI 返回 HTTP {exc.code}"
-            error = DistillerError(message, retry_after=retry_after)
+            error = DistillerError(
+                message,
+                retry_after=retry_after,
+                status_code=exc.code,
+                stage="http",
+            )
             if idx + 1 < len(candidates) and exc.code in {401, 403, 404, 502, 503, 504}:
                 log_line(settings, f"提炼端点 {url} 返回 HTTP {exc.code}，切换备用端点")
                 continue
             raise error from exc
         except (URLError, TimeoutError, OSError) as exc:
-            error = DistillerError(f"CLIProxyAPI 请求失败：{exc}")
+            error = DistillerError(f"CLIProxyAPI 请求失败：{exc}", stage="network")
             if idx + 1 < len(candidates):
                 log_line(settings, f"提炼端点 {url} 连接失败，切换备用端点")
                 continue
@@ -1165,12 +1266,12 @@ def request_model(
     try:
         response_data = json.loads(raw_response)
     except json.JSONDecodeError as exc:
-        raise DistillerError("CLIProxyAPI 返回的不是 JSON") from exc
+        raise DistillerError("CLIProxyAPI 返回的不是 JSON", stage="response") from exc
     if not isinstance(response_data, dict):
-        raise DistillerError("CLIProxyAPI 返回结构无效")
+        raise DistillerError("CLIProxyAPI 返回结构无效", stage="response")
     choices = response_data.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise DistillerError("CLIProxyAPI 返回中没有 choices")
+        raise DistillerError("CLIProxyAPI 返回中没有 choices", stage="response")
     first = choices[0] if isinstance(choices[0], dict) else {}
     message = first.get("message") if isinstance(first, dict) else {}
     text = content_text(message.get("content") if isinstance(message, dict) else "")
@@ -1205,9 +1306,9 @@ def parse_distillation_json(text: str) -> dict[str, Any]:
             parse_constant=reject_non_finite,
         )
     except (json.JSONDecodeError, ValueError) as exc:
-        raise DistillerError("Gemini 提炼结果不是可解析的 JSON") from exc
+        raise DistillerError("Gemini 提炼结果不是可解析的 JSON", stage="response") from exc
     if not isinstance(value, dict):
-        raise DistillerError("Gemini 提炼结果不是 JSON 对象")
+        raise DistillerError("Gemini 提炼结果不是 JSON 对象", stage="response")
 
     fields = {
         "keep", "title", "summary", "knowledge", "patterns", "decisions",
@@ -1221,21 +1322,21 @@ def parse_distillation_json(text: str) -> dict[str, Any]:
             details.append("缺少字段")
         if extra:
             details.append("包含未声明字段")
-        raise DistillerError("Gemini 提炼结果字段不符合 schema（" + "、".join(details) + "）")
+        raise DistillerError("Gemini 提炼结果字段不符合 schema（" + "、".join(details) + "）", stage="response")
     if type(value["keep"]) is not bool:
-        raise DistillerError("Gemini 提炼结果 keep 必须为布尔值")
+        raise DistillerError("Gemini 提炼结果 keep 必须为布尔值", stage="response")
     if not isinstance(value["title"], str) or not isinstance(value["summary"], str):
-        raise DistillerError("Gemini 提炼结果 title 和 summary 必须为字符串")
+        raise DistillerError("Gemini 提炼结果 title 和 summary 必须为字符串", stage="response")
 
     arrays: dict[str, list[str]] = {}
     for key in ("knowledge", "patterns", "decisions", "gotchas", "next_steps"):
         raw = value[key]
         if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-            raise DistillerError(f"Gemini 提炼结果 {key} 必须为字符串数组")
+            raise DistillerError(f"Gemini 提炼结果 {key} 必须为字符串数组", stage="response")
         arrays[key] = [redact_text(item.strip()) for item in raw if item.strip()]
 
     if value["keep"] and not value["summary"].strip() and not any(arrays.values()):
-        raise DistillerError("Gemini 提炼结果 keep=true 时必须包含可复用内容")
+        raise DistillerError("Gemini 提炼结果 keep=true 时必须包含可复用内容", stage="response")
 
     title = redact_text(value["title"].strip())
     summary = redact_text(value["summary"].strip())
@@ -1438,6 +1539,13 @@ def _output_specs(
     return specs
 
 
+def _capture_supports_maintenance_flag() -> bool:
+    try:
+        return "include_maintenance_template" in inspect.signature(capture_note).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _prepare_output(spec: dict[str, Any], source_hash: str) -> Path:
     """Create a pending output once, or reuse only its pristine managed copy."""
     target = (vault_path() / str(spec["directory"]) / str(spec["filename"])).resolve()
@@ -1448,21 +1556,24 @@ def _prepare_output(spec: dict[str, Any], source_hash: str) -> Path:
                 raise DistillerError(f"提炼输出已被人工修改或缺少完整指纹：{target.name}")
         return target
 
-    created = capture_note(
-        source="gemini-distiller",
-        title=str(spec["title"]),
-        summary=str(spec.get("summary") or ""),
-        project=str(spec.get("project") or spec.get("metadata_extra", {}).get("project") or ""),
-        knowledge=list(spec.get("knowledge") or []),
-        decisions=list(spec.get("decisions") or []),
-        gotchas=list(spec.get("gotchas") or []),
-        next_steps=list(spec.get("next_steps") or []),
-        tags=list(spec.get("tags") or []),
-        directory=str(spec["directory"]),
-        filename=str(spec["filename"]),
-        overwrite=False,
-        metadata_extra=dict(spec["metadata_extra"]),
-    )
+    capture_kwargs: dict[str, Any] = {
+        "source": "gemini-distiller",
+        "title": str(spec["title"]),
+        "summary": str(spec.get("summary") or ""),
+        "project": str(spec.get("project") or spec.get("metadata_extra", {}).get("project") or ""),
+        "knowledge": list(spec.get("knowledge") or []),
+        "decisions": list(spec.get("decisions") or []),
+        "gotchas": list(spec.get("gotchas") or []),
+        "next_steps": list(spec.get("next_steps") or []),
+        "tags": list(spec.get("tags") or []),
+        "directory": str(spec["directory"]),
+        "filename": str(spec["filename"]),
+        "overwrite": False,
+        "metadata_extra": dict(spec["metadata_extra"]),
+    }
+    if _capture_supports_maintenance_flag():
+        capture_kwargs["include_maintenance_template"] = False
+    created = capture_note(**capture_kwargs)
     if created.resolve() != target:
         # ``write_note`` avoided a race with an independently-created target.  Keep
         # this generated evidence inactive rather than silently treating it as the
@@ -1488,14 +1599,29 @@ def _model_extracted_evidence_body(body: str, source_session: str) -> str:
     try:
         start = next(index for index, line in enumerate(lines) if line.strip() == marker)
     except StopIteration:
-        lines.extend(["", marker])
-        start = len(lines) - 1
+        links_idx = next(
+            (index for index, line in enumerate(lines) if line.strip() == "## 相关链接"),
+            None,
+        )
+        if links_idx is not None:
+            insert_at = links_idx
+            while insert_at > 0 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines[insert_at:links_idx] = ["", marker]
+            start = insert_at + 1
+            end = start + 1
+        else:
+            lines.extend(["", marker])
+            start = len(lines) - 1
+            end = len(lines)
+    else:
+        end = next(
+            (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
+            len(lines),
+        )
 
-    end = next(
-        (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
-        len(lines),
-    )
     section: list[str] = []
+    has_session_line = False
     for line in lines[start + 1:end]:
         stripped = line.strip()
         if re.fullmatch(r"-\s*(?:适用条件|验证方式)：\s*", stripped):
@@ -1503,12 +1629,17 @@ def _model_extracted_evidence_body(body: str, source_session: str) -> str:
         if re.fullmatch(r"-\s*关联项目或会话：\s*", stripped):
             if source_session:
                 section.append(f"- 关联项目或会话：{source_session}")
+                has_session_line = True
             continue
+        if stripped.startswith("- 关联项目或会话："):
+            has_session_line = True
         if stripped.startswith("- 证据等级：") or stripped.startswith("- 复核要求："):
             continue
         section.append(line)
     while section and not section[-1].strip():
         section.pop()
+    if source_session and not has_session_line:
+        section.append(f"- 关联项目或会话：{source_session}")
     section.extend(
         [
             "- 证据等级：模型提取，未经独立验证（model-extracted）。",
