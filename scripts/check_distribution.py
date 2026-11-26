@@ -160,26 +160,49 @@ def assert_root_version_matches(root: Path = ROOT) -> None:
     assert_version_consistency(root)
 
 
+def _strip_manifest_comment(line: str) -> str:
+    """Drop an unescaped ``#`` comment, matching distutils.text_file rules."""
+    position = line.find("#")
+    if position == -1:
+        return line
+    if position == 0 or line[position - 1] != "\\":
+        return line[:position]
+    return line.replace("\\#", "#")
+
+
 def _manifest_lines(root: Path) -> "list":
-    """Return logical MANIFEST.in commands with backslash continuations joined."""
+    """Return logical MANIFEST.in commands like TextFile(join_lines, strip_comments).
+
+    Each physical line has its comment removed before continuation handling.
+    A comment-only line is skipped before joining and keeps a pending join
+    alive, while a blank line joins into the pending text and ends it, which is
+    exactly what distutils.text_file.TextFile does.
+    """
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
         raise ValueError("缺少 MANIFEST.in")
     lines = []
-    pending = ""
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        physical = raw.rstrip()
-        if pending:
-            physical = pending + physical.lstrip()
-            pending = ""
-        if physical.endswith("\\"):
-            pending = physical[:-1]
+    pending = None
+    for raw in path.read_text(encoding="utf-8").splitlines(True):
+        line = raw
+        if "#" in line:
+            line = _strip_manifest_comment(line)
+            if line.strip() == "":
+                continue
+        if pending is not None:
+            line = pending + line
+            pending = None
+        line = line.rstrip()
+        if line == "":
             continue
-        command = physical.split("#", 1)[0].strip()
+        if line.endswith("\\"):
+            pending = line[:-1]
+            continue
+        command = line.strip()
         if command:
             lines.append(command)
-    if pending:
-        command = pending.split("#", 1)[0].strip()
+    if pending is not None:
+        command = pending.strip()
         if command:
             lines.append(command)
     return lines

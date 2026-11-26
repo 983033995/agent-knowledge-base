@@ -365,6 +365,62 @@ class PackagingConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config.json"):
             check_distribution.check_packaging_config(self.root)
 
+    def test_inline_comment_continuation_is_merged(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "exclude config.json distiller.json\ninclude \\ # JSON files\n    *.json\n",
+            encoding="utf-8",
+        )
+        merged = [" ".join(line.split()) for line in check_distribution._manifest_lines(self.root)]
+        self.assertEqual(merged, ["exclude config.json distiller.json", "include *.json"])
+        with self.assertRaisesRegex(ValueError, "config.json"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_comment_line_between_continuation_is_ignored(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "exclude config.json distiller.json\ninclude \\\n# JSON only\n*.json\n",
+            encoding="utf-8",
+        )
+        merged = [" ".join(line.split()) for line in check_distribution._manifest_lines(self.root)]
+        self.assertEqual(merged, ["exclude config.json distiller.json", "include *.json"])
+        with self.assertRaisesRegex(ValueError, "config.json"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_manifest_parser_matches_text_file(self) -> None:
+        try:
+            from distutils.text_file import TextFile
+        except ImportError:  # pragma: no cover - depends on the interpreter
+            self.skipTest("TextFile 不可用")
+        fixtures = (
+            "exclude config.json distiller.json\ninclude \\ # JSON files\n    *.json\n",
+            "exclude config.json distiller.json\ninclude \\\n# note\n*.json\n",
+            "prune vault\ninclude \\\n\n*.json\n",
+            "include a\\#b.md\n",
+            "include README.md\nexclude config.json\n",
+        )
+        for body in fixtures:
+            with self.subTest(body=body):
+                (self.root / "MANIFEST.in").write_text(body, encoding="utf-8")
+                expected = []
+                reader = TextFile(
+                    filename=str(self.root / "MANIFEST.in"), strip_comments=1,
+                    skip_blanks=1, rstrip_ws=1, join_lines=1,
+                )
+                try:
+                    while True:
+                        line = reader.readline()
+                        if line is None:
+                            break
+                        expected.append(line.strip())
+                finally:
+                    reader.close()
+                self.assertEqual(check_distribution._manifest_lines(self.root), expected)
+
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))
 
