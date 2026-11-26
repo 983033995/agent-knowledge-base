@@ -41,7 +41,7 @@ AKB_DISTILLER_AUTOSTART=0 akb distill-retry --error-contains "发布恢复失败
 
 源码检出继续使用本机 config.json/distiller.json，既有用户 Hook 的脚本路径可保留。安装版默认状态在 ~/.local/share/agent-knowledge-base，AKB_HOME 可覆盖。AKB_CONFIG 与 AKB_DISTILLER_CONFIG 指向具体文件，AKB_VAULT 对正文位置拥有最高优先级。显式用户配置拥有其 Vault，安装启动器不会再强行覆盖。
 
-生命周期 Hook 标准输入上限为 1 MiB（超限安全降级且不回显载荷）；`SessionStart` 自动注入局部 `AKB_HOOK_FAST_RECALL=1`，若 `search-index.sqlite3` 缺失或版本待升级则立即跳过全量扫描返回空上下文，并在允许自启动时派生脱离会话的后台进程预热索引。MCP stdio 服务内置基于 `select` 的父进程孤儿看门狗（可通过 `AKB_MCP_WATCHDOG_SECONDS` 与 `AKB_MCP_IDLE_TIMEOUT_SECONDS` 调整轮询周期与空闲退出阈值），避免宿主异常终止后残留孤儿进程。可写 `StateStore` 事务以及 `distiller.log` / `distiller-worker.log`（含轮转分片）自动收紧文件权限为 `0600`；只读访问不创建数据库且不修改既有文件权限。
+生命周期 Hook 标准输入上限为 1,048,576 字符（超限安全降级且不回显载荷）；`SessionStart` 自动注入局部 `AKB_HOOK_FAST_RECALL=1`，若 `search-index.sqlite3` 缺失或版本待升级则立即跳过全量扫描返回空上下文，并在允许自启动时派生脱离会话的后台进程预热索引。MCP stdio 服务内置基于 `select` 的父进程孤儿看门狗（可通过 `AKB_MCP_WATCHDOG_SECONDS` 与 `AKB_MCP_IDLE_TIMEOUT_SECONDS` 调整轮询周期与空闲退出阈值），避免宿主异常终止后残留孤儿进程。可写 `StateStore` 事务以及 `distiller.log` / `distiller-worker.log`（含轮转分片）自动收紧文件权限为 `0600`；只读访问不创建数据库且不修改既有文件权限。
 
 提炼鉴权优先使用环境变量中的密钥。未提供环境变量密钥而配置了非空 `auth_command` 时，脚本出错或未返回有效凭据会让本次提炼请求失败，不再回退到 CLIProxyAPI 配置。未配置 `auth_command` 时，仍可从 `~/.cli-proxy-api/config.yaml`（或 `CLIPROXY_CONFIG` 指定的文件）读取密钥。
 

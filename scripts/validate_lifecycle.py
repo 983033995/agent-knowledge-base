@@ -58,6 +58,12 @@ def validate() -> dict:
                     raise ValueError("Adapter command failed for " + source)
                 return json.loads(result.stdout) if result.stdout.strip() else None
 
+            warmup = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/akb.py"), "search", "", "--limit", "1"],
+                capture_output=True, text=True, env=environment, timeout=30,
+            )
+            if warmup.returncode != 0 or warmup.stderr != "":
+                raise ValueError("Index warmup failed for " + source)
             started = run("recall" if source == "deepseek" else "start", event)
             if source == "deepseek":
                 context = started["context"]

@@ -74,7 +74,7 @@ frontmatter `valid_to` 支持 `YYYY-MM-DD`（按当日结束前仍有效，严�
 `context_role: project-overview` 或 `project_overview: true` 可标记稳定项目概览；普通 `scope: user` 在空查询下严格排除，但标记 `context_role: user-overview` 或 `pinned: true` 的活跃未过期用户概览可在项目命中不足上限时最多补位 1 条（摘要不超过 900 字符，且不挤占已有项目命中）。
 
 启动上下文只做一次检索，最多三篇、约 2800 字符，并对非空 `source_session` 去重（同一来源会话最多保留最高分 1 篇），读取不调用云模型。
-Hook 标准输入限制为 1 MiB；`SessionStart` 默认启用 `AKB_HOOK_FAST_RECALL=1`，若索引缺失或版本待升级则立即短路返回空上下文并在后台异步预热，绝不回退全库 Markdown 扫描阻塞会话。
+Hook 标准输入限制为 1,048,576 字符；`SessionStart` 默认启用 `AKB_HOOK_FAST_RECALL=1`，若索引缺失或版本待升级则立即短路返回空上下文并在后台异步预热，绝不回退全库 Markdown 扫描阻塞会话。
 同次检索可复用来源快照，但会检查文件变化；不会跨请求缓存版本有效性。
 `akb feedback <note_ref> --vote helpful|outdated|irrelevant|clear [--reason ...] [--source ...] [--json]` 将质量反馈原子持久化到状态库：`helpful` 适度提权（`+3`），模型提炼笔记标为 `outdated`/`irrelevant` 时默认检索自动隐藏，手工笔记标为 `outdated`/`irrelevant` 时降权（`-5`）并附加告警标识，不直接改写笔记正文。
 
