@@ -97,6 +97,53 @@ class SecurityContractTests(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertEqual(akb.redact_text(sample), sample)
 
+    def test_adjacent_connection_strings_redact_every_password(self) -> None:
+        samples = {
+            '{"a":"postgres://u:p1@h1/db","b":"mysql://u:p2@h2/db"}':
+                '{"a":"postgres://u:[REDACTED]@h1/db","b":"mysql://u:[REDACTED]@h2/db"}',
+            '{"a":"postgres://u:p1@h1","b":"mysql://u:p2@h2"}':
+                '{"a":"postgres://u:[REDACTED]@h1","b":"mysql://u:[REDACTED]@h2"}',
+            "postgres://u:p1@h1,mysql://u:p2@h2":
+                "postgres://u:[REDACTED]@h1,mysql://u:[REDACTED]@h2",
+            "postgres://u:p1@h1;mysql://u:p2@h2":
+                "postgres://u:[REDACTED]@h1;mysql://u:[REDACTED]@h2",
+        }
+        for raw, expected in samples.items():
+            with self.subTest(raw=raw):
+                cleaned = akb.redact_text(raw)
+                self.assertEqual(cleaned, expected)
+                self.assertNotIn("p1", cleaned)
+                self.assertNotIn("p2", cleaned)
+                self.assertEqual(akb.redact_text(cleaned), expected)
+
+    def test_authority_scan_stops_at_structural_delimiters(self) -> None:
+        unchanged = (
+            '["https://example.com:443","dev@example.org"]',
+            "['https://example.com:443','dev@example.org']",
+            "<https://example.com:443> <dev@example.org>",
+            "`https://example.com:443` `dev@example.org`",
+            "(https://example.com:443) (dev@example.org)",
+            "https://example.com:443,dev@example.org",
+            "[https://example.com:443] dev@example.org",
+            "{https://example.com:443} dev@example.org",
+        )
+        for sample in unchanged:
+            with self.subTest(sample=sample):
+                self.assertEqual(akb.redact_text(sample), sample)
+        redacted = {
+            "postgres://u:p1@[::1]:5432/db": "postgres://u:[REDACTED]@[::1]:5432/db",
+            "(postgres://u:p1@h1/db)": "(postgres://u:[REDACTED]@h1/db)",
+            "<mysql://u:p2@h2>": "<mysql://u:[REDACTED]@h2>",
+            "`postgres://u:p1@h1/db`": "`postgres://u:[REDACTED]@h1/db`",
+            '["postgres://u:p1@h1/db"]': '["postgres://u:[REDACTED]@h1/db"]',
+        }
+        for raw, expected in redacted.items():
+            with self.subTest(raw=raw):
+                cleaned = akb.redact_text(raw)
+                self.assertEqual(cleaned, expected)
+                self.assertNotIn("p1", cleaned)
+                self.assertNotIn("p2", cleaned)
+
     def test_dotted_text_redaction_stays_under_budget(self) -> None:
         text = ("a.b.c." * 3334)[:20000]
         self.assertEqual(len(text), 20000)

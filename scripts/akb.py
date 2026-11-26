@@ -259,17 +259,22 @@ def short_hash(value: str, length: int = 10) -> str:
 
 
 _SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
-_AUTHORITY_DELIMS = frozenset("/?#")
+# Stop userinfo at structural separators as well as RFC authority delimiters.
+# A raw quote, comma, bracket or backtick otherwise glues the next URL or email
+# into this password. ``;`` and ``|`` stay inside userinfo so passwords may
+# contain them; scanning resumes after ``@`` and still reaches a later scheme.
+_AUTHORITY_DELIMS = frozenset("/?#\"'`<>,()[]{}")
 
 
 def _redact_connection_passwords(value: str) -> str:
     """Replace only the password in ``scheme://user:password@host``.
 
-    Authority ends at the first ``/``, ``?``, ``#`` or whitespace, so a port,
-    path or query that merely contains ``@`` is left untouched. User characters
-    exclude ``:/?#@`` and whitespace; the password excludes ``/?#@`` and
-    whitespace and may contain ``:``. The scan is anchored on ``://`` and
-    advances past each marker, so dotted prose stays linear.
+    Authority ends at the first ``/``, ``?``, ``#``, whitespace, quote, comma,
+    angle bracket, backtick or bracket. A port, path, query or neighbouring
+    email is therefore not read as a password. After a password is replaced,
+    scanning resumes at the character following that ``@`` so a later
+    ``scheme://`` is not skipped. The scan is anchored on ``://`` and advances
+    every iteration, so dotted prose stays linear.
     """
     if "://" not in value:
         return value
@@ -302,8 +307,9 @@ def _redact_connection_passwords(value: str) -> str:
                 parts.append(value[anchor:info_start])
                 parts.append(user)
                 parts.append(":[REDACTED]@")
-                parts.append(userinfo[at + 1:])
-                cursor = info_end
+                # Resume on the host side of ``@``. Jumping to the end of this
+                # authority would copy a following ``scheme://`` verbatim.
+                cursor = info_start + at + 1
                 continue
         parts.append(value[cursor:info_start])
         cursor = info_start
