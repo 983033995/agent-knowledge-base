@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import select
 import sys
-from typing import Any
+import weakref
+from typing import Any, Callable
 
 from akb import (
     build_context,
@@ -215,16 +219,147 @@ def send(message: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _read_bounded_line(limit: int, message: str) -> bytes:
-    line = sys.stdin.buffer.readline(limit + 1)
+_RAW_READERS = weakref.WeakKeyDictionary()
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        return default
+
+
+def _mcp_watchdog_seconds() -> float:
+    value = _env_float("AKB_MCP_WATCHDOG_SECONDS", 5.0)
+    if value < 0.05:
+        return 0.05
+    return value
+
+
+def _mcp_idle_timeout_seconds() -> float:
+    value = _env_float("AKB_MCP_IDLE_TIMEOUT_SECONDS", 0.0)
+    if value < 0.0:
+        return 0.0
+    return value
+
+
+class _RawLineReader:
+    """Line reader that polls a real fd so an orphaned MCP process can exit."""
+
+    def __init__(self, raw: Any, initial_ppid: int) -> None:
+        self.raw = raw
+        self.initial_ppid = initial_ppid
+        self.buf = bytearray()
+        self.eof = False
+        self.waited = 0.0
+
+    def readline(self, max_bytes: int) -> bytes | None:
+        while True:
+            newline = self.buf.find(b"\n")
+            if newline != -1 and newline + 1 <= max_bytes:
+                line = bytes(self.buf[: newline + 1])
+                del self.buf[: newline + 1]
+                return line
+            if len(self.buf) >= max_bytes:
+                line = bytes(self.buf[:max_bytes])
+                del self.buf[:max_bytes]
+                return line
+            if self.eof:
+                if not self.buf:
+                    return b""
+                line = bytes(self.buf)
+                self.buf.clear()
+                return line
+            if not self._wait_and_fill():
+                return None
+
+    def read(self, length: int) -> bytes | None:
+        while len(self.buf) < length and not self.eof:
+            if not self._wait_and_fill():
+                return None
+        data = bytes(self.buf[:length])
+        del self.buf[:length]
+        return data
+
+    def _parent_gone(self) -> bool:
+        current_ppid = os.getppid()
+        return self.initial_ppid > 1 and current_ppid != self.initial_ppid and current_ppid == 1
+
+    def _wait_and_fill(self) -> bool:
+        watchdog = _mcp_watchdog_seconds()
+        idle_limit = _mcp_idle_timeout_seconds()
+        while True:
+            try:
+                readable, _, _ = select.select([self.raw], [], [], watchdog)
+            except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+                return self._read_blocking()
+            if not readable:
+                if self._parent_gone():
+                    return False
+                self.waited += watchdog
+                if idle_limit > 0.0 and self.waited >= idle_limit:
+                    return False
+                continue
+            try:
+                chunk = os.read(self.raw.fileno(), 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                self.eof = True
+                return True
+            if not chunk:
+                self.eof = True
+                return True
+            self.buf.extend(chunk)
+            self.waited = 0.0
+            return True
+
+    def _read_blocking(self) -> bool:
+        try:
+            chunk = self.raw.read(65536)
+        except OSError:
+            self.eof = True
+            return True
+        if not chunk:
+            self.eof = True
+            return True
+        self.buf.extend(chunk)
+        return True
+
+
+def _shared_raw_reader(stream: Any, initial_ppid: int) -> _RawLineReader | None:
+    raw = getattr(stream, "raw", None)
+    candidate = raw if raw is not None else stream
+    try:
+        fd = candidate.fileno()
+    except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+        return None
+    if not isinstance(fd, int) or fd < 0:
+        return None
+    reader = _RAW_READERS.get(candidate)
+    if reader is None:
+        reader = _RawLineReader(candidate, initial_ppid)
+        _RAW_READERS[candidate] = reader
+    reader.initial_ppid = initial_ppid
+    return reader
+
+
+def _read_bounded_line(limit: int, message: str, stream: Any) -> bytes:
+    line = stream.readline(limit + 1)
     if len(line) > limit:
         raise ValueError(message)
     return line
 
 
-def read_message() -> dict[str, Any] | None:
+def _parse_mcp_message(
+    read_line: Callable[[int, str], Any],
+    read_bytes: Callable[[int], Any],
+) -> dict[str, Any] | None:
     while True:
-        first = _read_bounded_line(
+        first = read_line(
             MAX_CONTENT_LENGTH,
             f"MCP 单行请求超出上限 ({MAX_CONTENT_LENGTH} bytes)",
         )
@@ -240,7 +375,7 @@ def read_message() -> dict[str, Any] | None:
         while True:
             if len(headers) >= MAX_HEADER_LINES:
                 raise ValueError(f"MCP header 行数超出上限 ({MAX_HEADER_LINES})")
-            line = _read_bounded_line(
+            line = read_line(
                 MAX_HEADER_BYTES,
                 f"MCP header 超出上限 ({MAX_HEADER_BYTES} bytes)",
             )
@@ -267,8 +402,8 @@ def read_message() -> dict[str, Any] | None:
             raise ValueError("MCP Content-Length 无效")
         if length > MAX_CONTENT_LENGTH:
             raise ValueError(f"MCP Content-Length 超出上限 ({MAX_CONTENT_LENGTH} bytes)")
-        payload = sys.stdin.buffer.read(length)
-        if len(payload) != length:
+        payload = read_bytes(length)
+        if payload is None or len(payload) != length:
             return None
     else:
         if len(first) > MAX_CONTENT_LENGTH:
@@ -283,6 +418,29 @@ def read_message() -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def read_message(stream: Any = None, initial_ppid: int | None = None) -> dict[str, Any] | None:
+    target_stream = sys.stdin.buffer if stream is None else stream
+    if initial_ppid is None:
+        initial_ppid = os.getppid()
+    reader = _shared_raw_reader(target_stream, initial_ppid)
+    if reader is None:
+        return _parse_mcp_message(
+            lambda limit, message: _read_bounded_line(limit, message, target_stream),
+            target_stream.read,
+        )
+    reader.waited = 0.0
+
+    def read_line(limit: int, message: str) -> bytes | None:
+        line = reader.readline(limit + 1)
+        if line is None:
+            return None
+        if len(line) > limit:
+            raise ValueError(message)
+        return line
+
+    return _parse_mcp_message(read_line, reader.read)
 
 
 def bounded_int(value: Any, default: int, minimum: int, maximum: int, label: str) -> int:
@@ -472,9 +630,10 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
 
 
 def main() -> int:
+    initial_ppid = os.getppid()
     while True:
         try:
-            request = read_message()
+            request = read_message(initial_ppid=initial_ppid)
         except ValueError as exc:
             send(
                 {
