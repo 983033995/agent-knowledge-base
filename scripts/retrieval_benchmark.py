@@ -303,6 +303,7 @@ def benchmark_cases() -> list[dict[str, Any]]:
             "split": "holdout",
             "mode": "project_not_displaced",
             "project": FULL_PROJECT,
+            "channel": "recall",
         },
         {
             "query": "",
@@ -311,6 +312,7 @@ def benchmark_cases() -> list[dict[str, Any]]:
             "split": "holdout",
             "mode": "overview_fill",
             "project": SPARSE_PROJECT,
+            "channel": "recall",
             "capability": "user_overview_fill",
         },
         {
@@ -473,6 +475,11 @@ def _filename_index(text: str, filename: str) -> int:
     return match.start() if match else -1
 
 
+def _excerpt_after_filename(text: str, filename: str, index: int) -> str:
+    rest = text[index + len(filename):]
+    return rest.split("\n### ", 1)[0].strip()
+
+
 def _recall_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
     import lifecycle
 
@@ -481,13 +488,13 @@ def _recall_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[s
     for key, path in paths.items():
         index = _filename_index(text, path.name)
         if index >= 0:
-            found.append((index, path))
+            found.append((index, path, _excerpt_after_filename(text, path.name, index)))
     found.sort(key=lambda item: (item[0], item[1].name))
-    return [{"path": path, "body": ""} for _, path in found]
+    return [{"path": path, "body": body} for _, path, body in found]
 
 
 def _query_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
-    if case.get("channel") == "recall":
+    if case.get("channel") == "recall" or case.get("kind") == "candidate_continuation":
         return _recall_results(case, paths)
     return akb.search_notes(
         query=case["query"],
@@ -499,25 +506,25 @@ def _query_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[st
 
 
 def _excerpt_within_fill_budget(text: str) -> bool:
-    body = text[:-1] if text.endswith("…") else text
-    return len(body) <= OVERVIEW_EXCERPT_LIMIT
+    return len(text) <= OVERVIEW_EXCERPT_LIMIT
 
 
-def _probe_capabilities(paths: dict[str, Path]) -> dict[str, bool]:
-    expired_ids = _result_ids(paths, akb.search_notes(query=EXPIRED_VALID_TO_TOKEN, limit=3))
-    current_ids = _result_ids(paths, akb.search_notes(query=CURRENT_VALID_TO_TOKEN, limit=3))
-    valid_to_filter = "expired-valid-to" not in expired_ids and "current-valid-to" in current_ids
-
-    sparse_ids = _result_ids(paths, akb.search_notes(query="", project=SPARSE_PROJECT, limit=3))
-    user_overview_fill = any(item in sparse_ids for item in ("fill-overview", "fill-pinned"))
-
-    recalled = _result_ids(paths, _recall_results({"project": CONTINUATION_PROJECT, "query": CONTINUATION_TOKEN}, paths))
-    keepers = [item for item in ("session-keep", "session-keep-b", "session-keep-c") if item in recalled]
-    source_session_dedupe = keepers == ["session-keep"] and "session-other" in recalled
+def retrieval_capabilities() -> dict[str, bool]:
+    """Gate strict checks on published APIs, never on the hits being measured."""
+    try:
+        version = int(getattr(search_index, "INDEX_SCHEMA_VERSION", 0))
+    except (TypeError, ValueError):
+        version = 0
+    strict = bool(
+        version >= 4
+        and hasattr(search_index, "note_is_expired")
+        and hasattr(search_index, "is_user_overview")
+    )
     return {
-        "valid_to_filter": valid_to_filter,
-        "user_overview_fill": user_overview_fill,
-        "source_session_dedupe": source_session_dedupe,
+        "strict_recall": strict,
+        "valid_to_filter": strict,
+        "user_overview_fill": strict,
+        "source_session_dedupe": strict,
     }
 
 
@@ -546,20 +553,22 @@ def _case_passed(
         if any(item in result_ids for item in ("fill-plain-user", "fill-pinned-false")):
             return False
         fillers = [item for item in ("fill-overview", "fill-pinned") if item in result_ids]
-        if not capabilities["user_overview_fill"]:
+        if not capabilities.get("strict_recall"):
             return result_ids == ["fill-project"]
-        if fillers != [result_ids[1]] or len(result_ids) != 2:
+        if len(result_ids) != 2 or result_ids[0] != "fill-project" or fillers != [result_ids[1]]:
             return False
         filler_id = fillers[0]
-        for row in results:
-            if _result_ids(paths, [row]) == [filler_id] and not _excerpt_within_fill_budget(str(row.get("body") or "")):
-                return False
-        return True
+        bodies = [
+            str(row.get("body") or "")
+            for row in results
+            if _result_ids(paths, [row]) == [filler_id]
+        ]
+        return bool(bodies) and all(body and _excerpt_within_fill_budget(body) for body in bodies)
     if mode == "source_session":
         keepers = [item for item in ("session-keep", "session-keep-b", "session-keep-c") if item in result_ids]
         if "session-keep" not in keepers:
             return False
-        if not capabilities["source_session_dedupe"]:
+        if not capabilities.get("strict_recall"):
             return len(keepers) >= 2
         return keepers == ["session-keep"] and "session-other" in result_ids
     if expected is not None:
@@ -570,17 +579,12 @@ def _case_passed(
 def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str, Any]:
     cases = [case for case in benchmark_cases() if split == "all" or case["split"] == split]
     cjk_patch = None if cjk_fragments else patch.object(search_index, "_DISABLE_CJK_FRAGMENTS", True)
-    capabilities = {
-        "valid_to_filter": False,
-        "user_overview_fill": False,
-        "source_session_dedupe": False,
-    }
+    capabilities = retrieval_capabilities()
     with isolated_corpus() as paths:
         if cjk_patch is not None:
             cjk_patch.start()
         corpus_note_count = len(paths)
         try:
-            capabilities = _probe_capabilities(paths)
             outcomes = []
             for case in cases:
                 results = _query_results(case, paths)
@@ -626,19 +630,37 @@ def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str
             for kind, rows in grouped.items() if kind not in {"answerable", "no-answer"}
         },
         "capability_gates": capabilities,
-        "failures": [item for item in outcomes if not item["passed"]],
+        "failures": [
+            item for item in outcomes
+            if not item["passed"] and item["kind"] != "answerable"
+        ],
+        "ranking_misses": [
+            item for item in outcomes
+            if not item["passed"] and item["kind"] == "answerable"
+        ],
         "limitations": [
             "Synthetic, hand-authored corpus and queries; this is not production relevance or user benefit.",
             "Ranking metrics use a single known relevant note per answerable query.",
+            "Answerable ranking misses stay in ranking_misses; special-case contract failures exit non-zero.",
             *(
                 [
-                    "valid_to exclusion, user-overview fill, and source-session dedupe stay gated until those retrieval behaviors are active.",
+                    "Strict valid_to, overview fill, and source-session checks turn on only when INDEX_SCHEMA_VERSION >= 4 and note_is_expired/is_user_overview exist.",
                 ]
-                if not all(capabilities.values())
+                if not capabilities.get("strict_recall")
                 else []
             ),
         ],
     }
+
+
+def benchmark_exit_code(report: dict[str, Any]) -> int:
+    special_failed = any(
+        float(item.get("pass_rate", 0)) < 1
+        for item in report.get("special_cases", {}).values()
+    )
+    if special_failed or report.get("failures"):
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -646,8 +668,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", choices=("all", "train", "holdout"), default="all")
     parser.add_argument("--lexical-only", action="store_true", help="compare against token-substring retrieval without CJK fragments")
     args = parser.parse_args(argv)
-    print(json.dumps(run_benchmark(args.split, cjk_fragments=not args.lexical_only), ensure_ascii=False, indent=2))
-    return 0
+    report = run_benchmark(args.split, cjk_fragments=not args.lexical_only)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return benchmark_exit_code(report)
 
 
 if __name__ == "__main__":

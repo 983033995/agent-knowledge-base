@@ -358,12 +358,237 @@ class RetrievalBenchmarkV09Tests(unittest.TestCase):
             self.assertGreaterEqual(result["special_cases"][kind]["count"], 3)
             self.assertEqual(result["special_cases"][kind]["pass_rate"], 1)
         gates = result["capability_gates"]
+        self.assertEqual(gates, retrieval_benchmark.retrieval_capabilities())
         self.assertEqual(
             set(gates),
-            {"valid_to_filter", "user_overview_fill", "source_session_dedupe"},
+            {"strict_recall", "valid_to_filter", "user_overview_fill", "source_session_dedupe"},
         )
+        self.assertEqual(len(set(gates.values())), 1)
         self.assertTrue(all(isinstance(value, bool) for value in gates.values()))
         self.assertTrue(all(item["pass_rate"] == 1 for item in result["special_cases"].values()))
+        self.assertEqual(retrieval_benchmark.benchmark_exit_code(result), 0)
+        self.assertFalse(result["failures"])
+
+
+class ValidToParserTests(unittest.TestCase):
+    def test_python39_fraction_offset_and_overflow_boundaries(self) -> None:
+        now = dt.datetime(2024, 5, 6, 7, 8, 9, tzinfo=dt.timezone.utc)
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06T07:08:08.1Z", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T07:08:09.1Z", now))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:08+0800", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:09+0800", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("9999-12-31T20:00:00-05:00", now))
+
+    def test_checker_errors_degrade_and_present_checker_is_authoritative(self) -> None:
+        now = dt.datetime(2024, 5, 6, 7, 8, 9, tzinfo=dt.timezone.utc)
+
+        def explode(value: object, moment: dt.datetime) -> bool:
+            raise OverflowError(str(value) + moment.isoformat())
+
+        with patch.object(akb.search_index, "note_is_expired", explode, create=True):
+            self.assertFalse(knowledge_audit.valid_to_is_expired("2020-01-01", now))
+        with patch.object(akb.search_index, "note_is_expired", lambda value, moment: True, create=True):
+            self.assertTrue(knowledge_audit.valid_to_is_expired("2999-01-01", now))
+
+
+class RedactionAndExpiredCandidateTests(unittest.TestCase):
+    def test_expired_notes_are_not_eligible_or_consolidation_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            write_note(
+                vault,
+                "10-技术笔记/live.md",
+                {"type": "knowledge", "status": "active", "title": "LiveNote9182", "project": "keep"},
+                "live",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/expired-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "ExpiredPair9182",
+                    "project": "keep",
+                    "valid_to": "1990-01-01",
+                    "source_session": "sessions/a.md",
+                },
+                "old",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/expired-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "ExpiredPair9182",
+                    "project": "keep",
+                    "valid_to": "1990-01-02T00:00:00.1Z",
+                    "source_session": "sessions/b.md",
+                },
+                "older",
+            )
+            result = audit_vault(vault)
+            expired = result["expired_by_valid_to"]
+            self.assertEqual(expired["count"], 2)
+            self.assertEqual(
+                [item["path"] for item in expired["sample"]],
+                ["10-技术笔记/expired-a.md", "10-技术笔记/expired-b.md"],
+            )
+            self.assertEqual(result["effective"]["eligible_for_default_retrieval"], 1)
+            self.assertEqual(result["consolidation_candidates"]["group_count"], 0)
+            self.assertEqual(result["consolidation_candidates"]["cross_source_groups"], [])
+
+    def test_path_like_project_and_windows_source_are_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            project = "/Volumes/资料盘/secret-vault/demo"
+            windows_source = "C:\\Users\\alice\\note.md"
+            drive_source = "D:\\data\\project.txt"
+            write_note(
+                vault,
+                "10-技术笔记/path-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "PathPair9182",
+                    "project": project,
+                    "source_session": windows_source,
+                },
+                "a",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/path-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "PathPair9182",
+                    "project": project,
+                    "source": drive_source,
+                },
+                "b",
+            )
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            digest = knowledge_audit._path_digest(project.casefold())
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["project"], digest)
+            self.assertNotIn(project, encoded)
+            self.assertNotIn("资料盘", encoded)
+            self.assertNotIn(json.dumps(windows_source)[1:-1], encoded)
+            self.assertNotIn(json.dumps(drive_source)[1:-1], encoded)
+            self.assertNotIn(":\\", encoded)
+            self.assertNotIn("PathPair9182", encoded)
+            self.assertNotIn("Users", " ".join(groups[0]["sources"]))
+
+
+class BenchmarkGateTests(unittest.TestCase):
+    def test_capability_gate_does_not_consult_query_results(self) -> None:
+        def explode(*args: object, **kwargs: object) -> list:
+            raise AssertionError("capability gate consulted retrieval")
+
+        with patch.object(akb, "search_notes", explode):
+            gates = retrieval_benchmark.retrieval_capabilities()
+        version = getattr(akb.search_index, "INDEX_SCHEMA_VERSION", 0)
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            version = 0
+        strict = bool(
+            version >= 4
+            and hasattr(akb.search_index, "note_is_expired")
+            and hasattr(akb.search_index, "is_user_overview")
+        )
+        self.assertEqual(set(gates.values()), {strict})
+
+    def test_excerpt_limit_and_strict_cases_fail_closed(self) -> None:
+        self.assertTrue(retrieval_benchmark._excerpt_within_fill_budget("9" * 900))
+        self.assertTrue(retrieval_benchmark._excerpt_within_fill_budget("9" * 899 + "…"))
+        self.assertFalse(retrieval_benchmark._excerpt_within_fill_budget("9" * 901))
+        self.assertFalse(retrieval_benchmark._excerpt_within_fill_budget("9" * 900 + "…"))
+
+        project = Path("/tmp/fill-project.md")
+        overview = Path("/tmp/fill-overview.md")
+        keep = Path("/tmp/session-keep.md")
+        keep_b = Path("/tmp/session-keep-b.md")
+        other = Path("/tmp/session-other.md")
+        paths = {
+            "fill-project": project,
+            "fill-overview": overview,
+            "session-keep": keep,
+            "session-keep-b": keep_b,
+            "session-other": other,
+        }
+        strict = {key: True for key in retrieval_benchmark.retrieval_capabilities()}
+        expired = {
+            "capability": "valid_to_filter",
+            "expected": None,
+            "unfiltered_expected": "expired-valid-to",
+        }
+        self.assertIsNone(retrieval_benchmark._expected_for_case(expired, strict))
+        self.assertEqual(
+            retrieval_benchmark._expected_for_case(expired, {key: False for key in strict}),
+            "expired-valid-to",
+        )
+        self.assertFalse(retrieval_benchmark._case_passed(
+            expired, None, ["expired-valid-to"], [{"path": project}], {"expired-valid-to": project}, strict,
+        ))
+        self.assertFalse(retrieval_benchmark._case_passed(
+            {"mode": "overview_fill"},
+            "fill-project",
+            ["fill-project", "fill-overview"],
+            [{"path": project, "body": "9"}, {"path": overview, "body": "9" * 901}],
+            paths,
+            strict,
+        ))
+        self.assertTrue(retrieval_benchmark._case_passed(
+            {"mode": "overview_fill"},
+            "fill-project",
+            ["fill-project", "fill-overview"],
+            [{"path": project, "body": "9"}, {"path": overview, "body": "9" * 900}],
+            paths,
+            strict,
+        ))
+        self.assertFalse(retrieval_benchmark._case_passed(
+            {"mode": "overview_fill"},
+            "fill-project",
+            ["fill-project"],
+            [{"path": project, "body": "9"}],
+            paths,
+            strict,
+        ))
+        self.assertFalse(retrieval_benchmark._case_passed(
+            {"mode": "source_session"},
+            "session-keep",
+            ["session-keep", "session-keep-b"],
+            [{"path": keep}, {"path": keep_b}],
+            paths,
+            strict,
+        ))
+        self.assertTrue(retrieval_benchmark._case_passed(
+            {"mode": "source_session"},
+            "session-keep",
+            ["session-keep", "session-other"],
+            [{"path": keep}, {"path": other}],
+            paths,
+            strict,
+        ))
+
+    def test_exit_code_ignores_ranking_misses_and_fails_contract_misses(self) -> None:
+        self.assertEqual(retrieval_benchmark.benchmark_exit_code({
+            "special_cases": {"scope": {"pass_rate": 1}},
+            "failures": [],
+            "ranking_misses": [{"kind": "answerable"}],
+        }), 0)
+        self.assertEqual(retrieval_benchmark.benchmark_exit_code({
+            "special_cases": {"expired_valid_to": {"pass_rate": 0.5}},
+            "failures": [],
+        }), 1)
+        self.assertEqual(retrieval_benchmark.benchmark_exit_code({
+            "special_cases": {"candidate_continuation": {"pass_rate": 1}},
+            "failures": [{"kind": "candidate_continuation"}],
+        }), 1)
 
 
 if __name__ == "__main__":

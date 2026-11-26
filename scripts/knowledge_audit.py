@@ -28,6 +28,10 @@ FIXTURE_TYPES = {"validation", *TEST_FIXTURE_TYPES}
 EXPIRED_SAMPLE_LIMIT = 20
 CONSOLIDATION_GROUP_LIMIT = 25
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_FRACTION = re.compile(r"[.,](\d+)(?=[+-]|Z$|$)", re.IGNORECASE)
+_ISO_SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
+_UNC_PATH = re.compile(r"^[/\\]{2}")
 _CONSOLIDATION_PRIORITY = {
     "project-topic": 0,
     "project-title": 1,
@@ -117,47 +121,90 @@ def _source_lineage(
     return "current", True, True
 
 
+def _normalize_iso_datetime(text: str) -> str:
+    """Make one-digit fractions and ``+HHMM`` offsets parseable on Python 3.9."""
+    if "T" not in text and " " in text:
+        text = text.replace(" ", "T", 1)
+    if len(text) <= 10:
+        return text
+    body, suffix = text[:10], text[10:]
+    suffix = _ISO_SHORT_OFFSET.sub(
+        lambda part: part.group(1) + ":" + (part.group(2) or "00"),
+        suffix,
+    )
+    suffix = _ISO_FRACTION.sub(lambda part: "." + part.group(1)[:6].ljust(6, "0"), suffix)
+    if suffix.endswith(("Z", "z")):
+        suffix = suffix[:-1] + "+00:00"
+    return body + suffix
+
+
+def _valid_to_is_expired_local(value: Any, now: dt.datetime) -> bool:
+    if isinstance(value, bool) or value is None or not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text.lower() in {"null", "none", "false"}:
+        return False
+    try:
+        if _DATE_ONLY.fullmatch(text):
+            return now.date() > dt.date.fromisoformat(text)
+        parsed = dt.datetime.fromisoformat(_normalize_iso_datetime(text))
+        current = now if parsed.tzinfo is not None else now.replace(tzinfo=None)
+        return current > parsed
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def valid_to_is_expired(value: Any, now: dt.datetime) -> bool:
     """Return whether ``valid_to`` is strictly past.
 
-    Date-only values stay valid through the end of that UTC calendar day.
-    Datetimes are compared as instants. ``Z`` and naive values are UTC.
-    Unparseable values are not treated as expired.
+    Date-only values stay valid through the end of that calendar day. Datetimes
+    compare as instants. When the recall index exposes ``note_is_expired``, that
+    implementation is authoritative; otherwise the local parser accepts Python
+    3.9 forms such as ``.1Z`` and ``+0800`` and swallows overflow.
     """
-    if isinstance(value, bool) or value is None:
-        return False
-    text = str(value).strip()
-    if not text or text.lower() in {"null", "none", "false"}:
-        return False
-    if now.tzinfo is None:
-        current = now.replace(tzinfo=dt.timezone.utc)
-    else:
-        current = now.astimezone(dt.timezone.utc)
-    if _DATE_ONLY.fullmatch(text):
+    checker = getattr(getattr(akb, "search_index", None), "note_is_expired", None)
+    if callable(checker):
         try:
-            day = dt.date.fromisoformat(text)
-        except ValueError:
+            return bool(checker(value, now))
+        except (ValueError, OverflowError, OSError, TypeError):
             return False
-        return current.date() > day
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    if "T" not in text and " " in text:
-        text = text.replace(" ", "T", 1)
-    try:
-        parsed = dt.datetime.fromisoformat(text)
-    except ValueError:
+    return _valid_to_is_expired_local(value, now)
+
+
+def _path_digest(text: str) -> str:
+    return "path:" + hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _is_absolute_path_token(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
         return False
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    else:
-        parsed = parsed.astimezone(dt.timezone.utc)
-    return current > parsed
+    if _WINDOWS_DRIVE.match(stripped) or _UNC_PATH.match(stripped):
+        return True
+    return stripped.startswith("/") or stripped.startswith("\\")
+
+
+def _project_is_path(text: str) -> bool:
+    if _is_absolute_path_token(text):
+        return True
+    return "/" in text or "\\" in text
+
+
+def _public_project(value: str) -> str:
+    if not value:
+        return ""
+    if _project_is_path(value):
+        return _path_digest(value)
+    return value
 
 
 def _valid_to_text(value: Any) -> str:
     if isinstance(value, bool) or value is None:
         return ""
-    return str(value).strip()[:64]
+    text = str(value).strip()[:64]
+    if _is_absolute_path_token(text) or _project_is_path(text):
+        return _path_digest(text)
+    return text
 
 
 def normalize_consolidation_label(value: Any) -> str:
@@ -209,16 +256,17 @@ def _topic_labels(metadata: dict[str, Any]) -> list[str]:
 
 
 def _source_token(value: str, vault: Path) -> str:
-    text = value.replace("\\", "/").strip()
+    raw = value.strip()
+    if _WINDOWS_DRIVE.match(raw) or _UNC_PATH.match(raw):
+        return _path_digest(raw)
+    text = raw.replace("\\", "/")
     path = Path(text).expanduser()
-    if not path.is_absolute():
+    if not path.is_absolute() and not text.startswith("/"):
         return text.casefold()
     try:
-        resolved = path.resolve()
-        relative = resolved.relative_to(vault.resolve())
-    except (OSError, RuntimeError, ValueError):
-        digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
-        return "external:" + digest
+        relative = path.resolve().relative_to(vault.resolve())
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return _path_digest(raw)
     return relative.as_posix().casefold()
 
 
@@ -276,14 +324,16 @@ def cross_source_groups(records: list[dict[str, Any]]) -> tuple[list[dict[str, A
             continue
         project_values = {str(item.get("project") or "") for item in members}
         shared_project = next(iter(project_values)) if len(project_values) == 1 else ""
+        safe_members = [_path_digest(item) if _is_absolute_path_token(item) else item for item in files]
+        safe_sources = [_path_digest(item) if _is_absolute_path_token(item) else item for item in sources]
         grouped.append({
             "match": match,
             "key_fingerprint": consolidation_fingerprint(match, key),
-            "members": files,
-            "sources": sources,
+            "members": safe_members,
+            "sources": safe_sources,
             "file_count": len(files),
             "source_count": len(sources),
-            "project": shared_project,
+            "project": _public_project(shared_project),
         })
 
     best: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -435,8 +485,13 @@ def audit_report() -> dict[str, Any]:
             else:
                 sync_published = True
 
+            note_expired = (
+                status not in STOPPED_STATUSES
+                and valid_to_is_expired(metadata.get("valid_to"), observed)
+            )
             default_visible = (
                 not inactive
+                and not note_expired
                 and not session_evidence
                 and not fixture
                 and sync_published
@@ -459,12 +514,12 @@ def audit_report() -> dict[str, Any]:
             title = akb.note_title(path, metadata).casefold()
             body_hash = hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
             title_groups[title].append((kind, status, body_hash, generated))
-            if status not in STOPPED_STATUSES:
-                if valid_to_is_expired(metadata.get("valid_to"), observed):
-                    expired_records.append({
-                        "path": relative,
-                        "valid_to": _valid_to_text(metadata.get("valid_to")),
-                    })
+            if note_expired:
+                expired_records.append({
+                    "path": relative,
+                    "valid_to": _valid_to_text(metadata.get("valid_to")),
+                })
+            elif status not in STOPPED_STATUSES:
                 consolidation_records.append({
                     "relative": relative,
                     "title": normalize_consolidation_label(title),
