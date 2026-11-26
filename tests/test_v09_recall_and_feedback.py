@@ -104,6 +104,21 @@ class RecallAndFeedbackTests(unittest.TestCase):
                 with patch.object(akb, "read_note", side_effect=AssertionError("scanned markdown")):
                     self.assertEqual(akb.search_notes("searchneedle", str(self.project)), [])
 
+    def test_fast_recall_serves_readable_index_while_writer_lock_is_held(self) -> None:
+        import fcntl
+
+        note = self.project_note("locked-recall")
+        db_path, _fts5 = akb._sync_search_index(self.vault, [note])
+        lock_path = db_path.with_name(db_path.name + ".lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.environ.pop("AKB_INDEX_NEEDS_WARMUP", None)
+        with patch.dict(os.environ, {"AKB_HOOK_FAST_RECALL": "1"}):
+            rows = akb.search_notes("searchneedle", str(self.project))
+            self.assertEqual([row["path"] for row in rows], [note])
+            self.assertNotIn("AKB_INDEX_NEEDS_WARMUP", os.environ)
+
     def test_valid_to_parity_and_clock_boundaries(self) -> None:
         now = dt.datetime(2026, 11, 26, 4, tzinfo=dt.timezone.utc).astimezone()
 

@@ -34,8 +34,19 @@ _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
 _UNC_PATH = re.compile(r"^[/\\]{2}")
 # Embedded-path probes run on free text that carries a nested absolute path.
 _EMBEDDED_FILE_URI = re.compile(r"file://[^\s'\"<>|\\)]+", re.IGNORECASE)
+_EMBEDDED_UNC_PATH = re.compile(r"\\\\[^\s'\"<>|]+")
 _EMBEDDED_WINDOWS_PATH = re.compile(r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/'\"<>|]+[\\/])*[^\s\\/'\"<>|]*")
-_EMBEDDED_POSIX_PATH = re.compile(r"(?<![\w:/%~+.-])/(?:[^\s/\\'\"<>|]+/)*[^\s/\\'\"<>|]+")
+# Accept a leading ":" or "=" before a rooted path without treating "://" as one.
+_EMBEDDED_POSIX_PATH = re.compile(
+    r"(?:(?<![\w/%~+.\-=])|(?<=[:=]))(/(?:[^\s/\\'\"<>|]+/)*[^\s/\\'\"<>|]+)"
+)
+_QUOTED_SPAN = re.compile(r"(['\"])(.*?)\1")
+# Private roots anywhere in a token force whole-token digests so paths with
+# spaces or surrounding prose never leak a partially masked remainder.
+_PRIVATE_ROOT = re.compile(
+    r"(?:(?<![\w/%~+.\-=])|(?<=[:=]))/+(?:Users|Volumes|home)/|[A-Za-z]:[\\/]|\\\\|file://",
+    re.IGNORECASE,
+)
 _CONSOLIDATION_PRIORITY = {
     "project-topic": 0,
     "project-title": 1,
@@ -195,10 +206,37 @@ def _is_absolute_path_token(text: str) -> bool:
     return stripped.startswith("/") or stripped.startswith("\\")
 
 
+def _looks_like_path(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _is_absolute_path_token(stripped) or stripped.lower().startswith("file:"):
+        return True
+    return any(
+        pattern.search(stripped)
+        for pattern in (_EMBEDDED_FILE_URI, _EMBEDDED_WINDOWS_PATH, _EMBEDDED_POSIX_PATH)
+    )
+
+
+def _redact_quoted_paths(text: str) -> str:
+    """Digest a whole quoted span (spaces included) when it carries a path."""
+    def _replace(match: "re.Match") -> str:
+        quote, inner = match.group(1), match.group(2)
+        if _looks_like_path(inner):
+            return quote + _path_digest(inner) + quote
+        return match.group(0)
+
+    return _QUOTED_SPAN.sub(_replace, text)
+
+
 def _redact_embedded_paths(text: str) -> str:
     """Replace absolute paths embedded in free text with ``path:<digest>`` tokens."""
-    redacted = text
-    for pattern in (_EMBEDDED_FILE_URI, _EMBEDDED_WINDOWS_PATH, _EMBEDDED_POSIX_PATH):
+    if _PRIVATE_ROOT.search(text):
+        return _path_digest(text)
+    redacted = _redact_quoted_paths(text)
+    for pattern in (
+        _EMBEDDED_FILE_URI, _EMBEDDED_UNC_PATH, _EMBEDDED_WINDOWS_PATH, _EMBEDDED_POSIX_PATH,
+    ):
         redacted = pattern.sub(lambda match: _path_digest(match.group(0)), redacted)
     return redacted
 
@@ -553,7 +591,7 @@ def audit_report() -> dict[str, Any]:
             title_groups[title].append((kind, status, body_hash, generated))
             if note_expired:
                 expired_records.append({
-                    "path": relative,
+                    "path": _redact_path_token(relative),
                     "valid_to": _valid_to_text(metadata.get("valid_to")),
                 })
             elif status not in STOPPED_STATUSES:

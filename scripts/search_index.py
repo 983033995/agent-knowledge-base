@@ -1110,7 +1110,15 @@ def _read_index(db_path: Path) -> Iterator[sqlite3.Connection | None]:
         except FileNotFoundError:
             pass  # First open or an index written by the previous version.
         if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if os.environ.get("AKB_HOOK_FAST_RECALL") != "1":
+                    raise
+                # A hook reads an already published index; a held writer lock must
+                # not turn a readable read-only snapshot into a warmup request.
+                os.close(fd)
+                fd = None
         conn = _open_index_db(db_path, writable=False)
         yield conn
     except sqlite3.DatabaseError as exc:

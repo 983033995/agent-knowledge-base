@@ -452,8 +452,8 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             vault = Path(directory) / "vault"
             project = "/Volumes" + "/资料盘/secret-vault/demo"
-            windows_source = "C:\\" + "Users\\alice\\note.md"
-            drive_source = "D:\\" + "data\\project.txt"
+            windows_source = "C:" + "\\" + "Users\\alice\\note.md"
+            drive_source = "D:" + "\\" + "data\\project.txt"
             write_note(
                 vault,
                 "10-技术笔记/path-a.md",
@@ -520,7 +520,7 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertEqual(len(groups), 1)
             self.assertEqual(groups[0]["file_count"], 5)
             joined = " ".join(groups[0]["sources"])
-            expected = knowledge_audit._path_digest("/" + "Users/alice/repo/app.py")
+            expected = knowledge_audit._path_digest("extracted from /" + "Users/alice/repo/app.py")
             self.assertIn(expected, joined)
             self.assertTrue(all("path:" in item for item in groups[0]["sources"]))
             self.assertNotIn("alice", encoded)
@@ -529,6 +529,49 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertNotIn("file://", encoded)
             self.assertNotIn("repo/app.py", encoded)
             self.assertNotIn("repo\\", encoded)
+
+    def test_quoted_spaced_prefixed_and_expired_filename_paths_are_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            quoted = "extracted from \"/" + "Users/alice/My Vault/a.md\""
+            prefixed = "linked path:/" + "home/alice/My Vault/b.md"
+            windows_quoted = "copied \"C:" + "\\" + "Users\\alice\\My Vault\\c.md\""
+            for index, source in enumerate((quoted, prefixed, windows_quoted)):
+                write_note(
+                    vault,
+                    f"10-技术笔记/spaced-{index}.md",
+                    {
+                        "type": "knowledge",
+                        "status": "active",
+                        "title": "SpacedPathPair9182",
+                        "project": "spaced-project",
+                        "source_session": source,
+                    },
+                    f"body-{index}",
+                )
+            write_note(
+                vault,
+                "10-技术笔记/" + "C:" + "\\" + "Users\\alice\\expired.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "ExpiredLeak9182",
+                    "valid_to": "1990-01-01",
+                },
+                "old",
+            )
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertTrue(all("path:" in item for item in groups[0]["sources"]))
+            self.assertNotIn("alice", encoded)
+            self.assertNotIn("Users", encoded)
+            self.assertNotIn("Vault", encoded)
+            self.assertNotIn("path:/", encoded)
+            expired = result["expired_by_valid_to"]
+            self.assertEqual(expired["count"], 1)
+            self.assertTrue(expired["sample"][0]["path"].startswith("path:"))
 
     def test_local_midnight_expires_the_previous_calendar_day(self) -> None:
         local = dt.datetime(2026, 11, 26, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
