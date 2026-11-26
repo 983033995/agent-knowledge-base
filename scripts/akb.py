@@ -28,8 +28,10 @@ from typing import Any, Iterable
 try:
     import akb_schema
     import search_index
+    from state_store import FEEDBACK_VOTES, StateStore
 except ImportError:  # pragma: no cover
     from scripts import akb_schema, search_index  # type: ignore[no-redef]
+    from scripts.state_store import FEEDBACK_VOTES, StateStore
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -816,8 +818,13 @@ def _note_matches_filters(
     include_inactive: bool,
     include_sessions: bool,
     has_query: bool,
+    user_overview_only: bool = False,
+    now: dt.datetime,
 ) -> bool:
-    if not include_inactive and str(metadata.get("status") or "active") in INACTIVE_STATUSES:
+    if not include_inactive and (
+        str(metadata.get("status") or "active") in INACTIVE_STATUSES
+        or search_index.note_is_expired(metadata.get("valid_to"), now)
+    ):
         return False
     raw_types = {
         norm
@@ -835,7 +842,9 @@ def _note_matches_filters(
         return False
     note_project = str(metadata.get("project") or "").strip()
     note_project_path = str(metadata.get("project_path") or metadata.get("project_key") or "").strip()
-    scope = str(metadata.get("scope") or "")
+    scope = str(metadata.get("scope") or "").strip().casefold()
+    if user_overview_only:
+        return search_index.is_user_overview(metadata)
     if resolved_project_path is not None:
         if note_project_path and (has_query or scope != "user"):
             try:
@@ -917,6 +926,14 @@ def _current_distilled_output(
     return True
 
 
+def _feedback_store() -> StateStore:
+    if path := os.environ.get("AKB_STATE_DB"):
+        return StateStore(Path(path))
+    from distiller import load_settings, queue_store
+
+    return queue_store(load_settings())
+
+
 def search_notes(
     query: str = "",
     project: str = "",
@@ -925,7 +942,10 @@ def search_notes(
     memory_type: str = "",
     include_inactive: bool = False,
     include_sessions: bool = False,
+    *,
+    include_user_overview: bool = False,
 ) -> list[dict[str, Any]]:
+    """Search Vault notes; when opted in, append a separate pool for lifecycle overview selection."""
     parsed_query = search_index.parse_query(query)
     project_lower = project.lower().strip()
     resolved_project_path: str | None = None
@@ -950,6 +970,14 @@ def search_notes(
     dir_filter = [str(d) for d in directories if str(d).strip()] if directories else None
     entries = dict(_iter_note_entries(vault, config, dir_filter))
     target_limit = max(1, min(limit, 50))
+    has_query = bool(parsed_query["raw"])
+    supplement = include_user_overview and bool(project_lower) and not has_query and not include_inactive
+    now = dt.datetime.now().astimezone()
+    feedback = _feedback_store().get_feedback_map(vault)
+    feedback_scores = {
+        relative: search_index.FEEDBACK_SCORES[entry["vote"]]
+        for relative, entry in feedback.items() if entry.get("vote") in search_index.FEEDBACK_SCORES
+    }
     filters = dict(
         project_lower=project_lower, resolved_project_path=resolved_project_path,
         memory_type=memory_type, include_inactive=include_inactive, include_sessions=include_sessions,
@@ -958,28 +986,40 @@ def search_notes(
     if search_cache_enabled():
         try:
             db_path, fts5 = _sync_search_index(vault, entries, path_stats=entries, scoped_directories=dir_filter)
-            with closing(search_index.query_candidate_batches(
-                db_path, fts5, parsed_query=parsed_query, directories=dir_filter,
-                prefixes=prefixes, vault=vault, page_size=target_limit, **filters,
-            )) as batches:
-                return _validated_search_batches(
-                    batches, entries, vault, target_limit, include_inactive,
-                    has_query=bool(parsed_query["raw"]),
-                )
+            def indexed_rows(user_overview_only: bool = False) -> list[dict[str, Any]]:
+                with closing(search_index.query_candidate_batches(
+                    db_path, fts5, parsed_query=parsed_query, directories=dir_filter,
+                    prefixes=prefixes, vault=vault, page_size=target_limit, now=now,
+                    user_overview_only=user_overview_only, feedback_scores=feedback_scores, **filters,
+                )) as batches:
+                    return _validated_search_batches(
+                        batches, entries, vault, target_limit, include_inactive,
+                        has_query=has_query, now=now, feedback=feedback,
+                    )
+
+            results = indexed_rows()
+            return results + indexed_rows(user_overview_only=True) if supplement else results
+        except search_index.SearchIndexUnavailableError:
+            if os.environ.get("AKB_HOOK_FAST_RECALL") == "1":
+                return []
         except (sqlite3.Error, OSError, ValueError):
             pass
 
     candidates: list[dict[str, Any]] = []
+    overviews: list[dict[str, Any]] = []
     for path, info in entries.items():
         relative = path.relative_to(vault).as_posix()
         if not _live_visible_note(path, vault):
             continue
         try:
             metadata, body = read_note(path)
-        except OSError:
+        except (OSError, ValueError):
             continue
         metadata = redact_value(metadata) if isinstance(metadata, dict) else {}
-        if not _note_matches_filters(metadata, has_query=bool(parsed_query["raw"]), **filters):
+        user_overview_only = supplement and search_index.is_user_overview(metadata)
+        if not _note_matches_filters(
+            metadata, has_query=has_query, user_overview_only=user_overview_only, now=now, **filters,
+        ):
             continue
         clean_body = redact_text(body)
         title = note_title(path, metadata)
@@ -988,14 +1028,25 @@ def search_notes(
             relative=relative, metadata=metadata, parsed_query=parsed_query,
             project_lower=project_lower, prefixes=prefixes,
         )
-        if parsed_query["raw"] and score <= 0:
+        if has_query and score <= 0:
             continue
-        candidates.append({
+        delta = feedback_scores.get(relative, 0)
+        if search_index.is_model_extracted(metadata):
+            if delta < 0 and not include_inactive:
+                continue
+            delta = max(0, delta)
+        (overviews if user_overview_only else candidates).append({
             "relative": relative, "metadata": metadata, "excerpt": clean_excerpt(clean_body, SEARCH_EXCERPT_CHARS),
-            "title": title, "score": score, "modified": info.st_mtime,
+            "title": title, "score": score + delta, "modified": info.st_mtime,
         })
-    candidates.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
-    return _validated_search_results(candidates, entries, vault, target_limit, include_inactive)
+    results = []
+    for group in (candidates, overviews):
+        group.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
+        results.extend(_validated_search_batches(
+            [group], entries, vault, target_limit, include_inactive,
+            has_query=False, now=now, feedback=feedback,
+        ))
+    return results
 
 
 def _validate_candidate_item(
@@ -1005,9 +1056,14 @@ def _validate_candidate_item(
     include_inactive: bool,
     published_state: list[set[str] | None],
     distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]],
+    now: dt.datetime,
+    feedback: dict[str, dict[str, Any]],
 ) -> dict[str, Any] | None:
     metadata = item["metadata"]
-    if not include_inactive and str(metadata.get("status") or "active") in INACTIVE_STATUSES:
+    if not include_inactive and (
+        str(metadata.get("status") or "active") in INACTIVE_STATUSES
+        or search_index.note_is_expired(metadata.get("valid_to"), now)
+    ):
         return None
     relative = item["relative"]
     path = vault / relative
@@ -1026,7 +1082,7 @@ def _validate_candidate_item(
         and not _current_distilled_output(path, metadata, distilled_source_snapshots)
     ):
         return None
-    return {
+    result = {
         "path": path,
         "relative": relative,
         "metadata": redact_value(metadata),
@@ -1035,6 +1091,10 @@ def _validate_candidate_item(
         "score": item["score"],
         "modified": item["modified"],
     }
+    vote = feedback.get(relative, {}).get("vote")
+    if vote in ("outdated", "irrelevant") and not search_index.is_model_extracted(metadata):
+        result["feedback_warning"] = vote
+    return result
 
 
 def _validated_search_batches(
@@ -1045,6 +1105,8 @@ def _validated_search_batches(
     include_inactive: bool,
     *,
     has_query: bool,
+    now: dt.datetime,
+    feedback: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     published_state: list[set[str] | None] = [None]
@@ -1056,7 +1118,7 @@ def _validated_search_batches(
         for item in batch:
             validated = _validate_candidate_item(
                 item, visible_paths, vault, include_inactive,
-                published_state, distilled_source_snapshots,
+                published_state, distilled_source_snapshots, now, feedback,
             )
             if validated is None:
                 continue
@@ -1067,15 +1129,6 @@ def _validated_search_batches(
             break
     results.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
     return results[:limit]
-
-
-def _validated_search_results(
-    candidates: Iterable[dict[str, Any]], visible_paths: dict[Path, os.stat_result],
-    vault: Path, limit: int, include_inactive: bool,
-) -> list[dict[str, Any]]:
-    return _validated_search_batches(
-        [candidates], visible_paths, vault, limit, include_inactive, has_query=False,
-    )
 
 
 def clean_excerpt(body: str, limit: int = 2600) -> str:
@@ -1317,7 +1370,7 @@ def resolve_note_reference(reference: str) -> Path:
         try:
             db_path, _ = _sync_search_index(vault, entries, path_stats=entries)
             relatives = search_index.lookup_reference_candidates(db_path, clean, vault=vault)
-        except OSError:
+        except (OSError, ValueError):
             pass
         else:
             candidates = [
@@ -1355,6 +1408,17 @@ def read_note_reference(reference: str, max_chars: int = 20000) -> dict[str, Any
         "metadata": redact_value(metadata),
         "content": content,
     }
+
+
+def record_note_feedback(
+    reference: str, vote: str, *, reason: str = "", source: str = "",
+) -> dict[str, Any]:
+    path = resolve_note_reference(reference)
+    vault = vault_path()
+    return _feedback_store().record_note_feedback(
+        vault, path.relative_to(vault).as_posix(), vote,
+        reason=redact_text(reason.strip()), source=redact_text(source.strip()),
+    )
 
 
 def _resolve_graph_reference(
@@ -1709,6 +1773,8 @@ def build_context_from_results(
     for item in results:
         metadata = item["metadata"]
         warning = "存在同题冲突候选，请核对来源；" if metadata.get("conflict_candidates") else ""
+        if vote := item.get("feedback_warning"):
+            warning += f"此笔记有负面反馈（{vote}），请核对后使用；"
         block = (
             f"\n\n### {item['title']}\n"
             f"来源：{item['relative']}\n"
@@ -2321,9 +2387,22 @@ def cmd_search(args: argparse.Namespace) -> int:
         print("没有找到匹配笔记。")
         return 0
     for item in results:
-        print(f"{item['score']:>3}  {item['relative']}  {item['title']}")
+        warning = f"  [反馈：{item['feedback_warning']}]" if item.get("feedback_warning") else ""
+        print(f"{item['score']:>3}  {item['relative']}  {item['title']}{warning}")
         if args.excerpt:
             print(f"     {clean_excerpt(item['body'], args.excerpt)}")
+    return 0
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    try:
+        result = record_note_feedback(args.note_ref, args.vote, reason=args.reason, source=args.source)
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeError(str(exc)) from exc
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"{result['path']}：{result['vote']}")
     return 0
 
 
@@ -2526,6 +2605,14 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--include-inactive", action="store_true")
     search.add_argument("--include-sessions", action="store_true")
     search.set_defaults(func=cmd_search)
+
+    feedback = subparsers.add_parser("feedback", help="记录或清除一篇笔记的本地召回反馈")
+    feedback.add_argument("note_ref")
+    feedback.add_argument("--vote", choices=FEEDBACK_VOTES, required=True)
+    feedback.add_argument("--reason", default="")
+    feedback.add_argument("--source", default="")
+    feedback.add_argument("--json", action="store_true")
+    feedback.set_defaults(func=cmd_feedback)
 
     context = subparsers.add_parser("context")
     context.add_argument("--query", default="")

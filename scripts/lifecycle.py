@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 from pathlib import Path
 from typing import Any
 
@@ -44,42 +45,69 @@ def _belongs_to_project(row: dict[str, Any], project_path: str) -> bool:
     return bool(project_name) and project_name == Path(target).name
 
 
-def _filter_project_recall(rows: list[dict[str, Any]], project_path: str, clean_query: str) -> list[dict[str, Any]]:
-    """Drop untagged notes. User-scope notes stay only when the query itself matched."""
-    kept: list[dict[str, Any]] = []
+def _recall_rows(
+    rows: list[dict[str, Any]], project_path: str, clean_query: str, limit: int,
+) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    overviews: list[dict[str, Any]] = []
+    seen_sessions: set[str] = set()
+    vault = akb.vault_path().resolve().as_posix()
+
+    def select(row: dict[str, Any]) -> bool:
+        source = str(_row_metadata(row).get("source_session") or "").strip().replace("\\", "/")
+        if source:
+            key = posixpath.normpath(posixpath.join(vault, source))
+            if key in seen_sessions:
+                return False
+            seen_sessions.add(key)
+        selected.append(row)
+        return True
+
     for row in rows:
-        if _belongs_to_project(row, project_path):
-            kept.append(row)
-            continue
-        scope = str(_row_metadata(row).get("scope") or "").strip().casefold()
-        if clean_query and scope == "user":
-            kept.append(row)
-    return kept
+        metadata = _row_metadata(row)
+        is_user = str(metadata.get("scope") or "").strip().casefold() == "user"
+        if project_path:
+            if is_user and not clean_query:
+                if akb.search_index.is_user_overview(metadata):
+                    overviews.append(row)
+                continue
+            if not is_user and not _belongs_to_project(row, project_path):
+                continue
+        if select(row) and len(selected) >= limit:
+            return selected
+
+    for row in overviews:
+        body = row["body"]
+        if len(body) > 900:
+            body = body[:899].rstrip() + "…"
+        if select({**row, "body": body}):
+            break
+    return selected
 
 
-def recall(cwd: str, query: str = "", *, allow_global: bool = False) -> str:
+def recall(cwd: str, query: str = "", *, allow_global: bool = False, limit: int = 3) -> str:
     clean_cwd = str(cwd or "").strip()
     clean_query = str(query or "").strip()
+    if limit <= 0:
+        return ""
+    candidate_limit = max(limit * 4, 12)
     dirs = [akb.knowledge_directory(), akb.patterns_directory()]
     if clean_cwd:
         if not Path(clean_cwd).is_absolute():
             return ""
         project_path = str(Path(clean_cwd).expanduser().resolve())
-        rows = akb.search_notes(
-            query=clean_query, project=project_path, limit=3, directories=dirs,
-        )
-        rows = _filter_project_recall(rows, project_path, clean_query)
-        if not rows:
-            return ""
-        context = akb.build_context_from_results(rows, project=project_path, max_chars=2800)
-        return "<akb-recalled-context>\n" + context + "\n</akb-recalled-context>"
-
-    if not allow_global or not clean_query:
+    elif allow_global and clean_query:
+        project_path = ""
+    else:
         return ""
-    rows = akb.search_notes(query=clean_query, project="", limit=3, directories=dirs)
+    rows = akb.search_notes(
+        query=clean_query, project=project_path, limit=candidate_limit, directories=dirs,
+        include_user_overview=bool(project_path and not clean_query),
+    )
+    rows = _recall_rows(rows, project_path, clean_query, limit)
     if not rows:
         return ""
-    context = akb.build_context_from_results(rows, project="", max_chars=2800)
+    context = akb.build_context_from_results(rows, project=project_path, max_chars=2800)
     return "<akb-recalled-context>\n" + context + "\n</akb-recalled-context>"
 
 

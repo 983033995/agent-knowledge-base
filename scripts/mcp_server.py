@@ -19,17 +19,20 @@ from akb import (
     health_report,
     note_neighbors,
     read_note_reference,
+    record_note_feedback,
     redact_text,
     search_notes,
     session_directory,
     status_report,
 )
+from akb_schema import PACKAGE_VERSION
 from distiller import FIXED_MODEL
+from state_store import FEEDBACK_VOTES
 
 
 SERVER_INFO = {
     "name": "agent-memory",
-    "version": "0.8.0",
+    "version": PACKAGE_VERSION,
 }
 
 MAX_CONTENT_LENGTH = 2 * 1024 * 1024
@@ -202,14 +205,28 @@ TOOLS.extend([
         "description": "只读聚合审计长期知识的来源、版本可见性、证据等级、空模板和标题配对；不改正文或状态，不调用模型。",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "memory_feedback",
+        "description": "记录或清除一篇笔记的本地召回反馈，只更新本地状态，不修改 Markdown。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Vault 相对路径、文件名或笔记标题"},
+                "vote": {"type": "string", "enum": list(FEEDBACK_VOTES)},
+                "reason": {"type": "string"},
+                "source": {"type": "string"},
+            },
+            "required": ["path", "vote"],
+        },
+    },
 ])
 
 for tool in TOOLS:
-    read_only = tool["name"] not in {"memory_capture", "memory_sync"}
+    read_only = tool["name"] not in {"memory_capture", "memory_sync", "memory_feedback"}
     tool["annotations"] = {
         "readOnlyHint": read_only,
         "destructiveHint": tool["name"] == "memory_sync",
-        "idempotentHint": read_only or tool["name"] == "memory_sync",
+        "idempotentHint": read_only or tool["name"] in {"memory_sync", "memory_feedback"},
         "openWorldHint": tool["name"] == "memory_capture",
     }
 
@@ -522,6 +539,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
                 "updated": str((row.get("metadata") or {}).get("updated") or (row.get("metadata") or {}).get("distilled_at") or ""),
                 "evidence_level": str((row.get("metadata") or {}).get("evidence_level") or ""),
                 "excerpt": clean_excerpt(row["body"], 1200),
+                **({"feedback_warning": row["feedback_warning"]} if "feedback_warning" in row else {}),
             }
             for row in rows
         ]
@@ -542,6 +560,18 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             limit=bounded_int(arguments.get("limit"), 20, 1, 50, "limit"),
             include_backlinks=bool(arguments.get("include_backlinks", True)),
         )
+    if name == "memory_feedback":
+        path = arguments.get("path")
+        vote = arguments.get("vote")
+        reason = arguments.get("reason", "")
+        source = arguments.get("source", "")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("memory_feedback 需要 path")
+        if vote not in FEEDBACK_VOTES:
+            raise ValueError(f"memory_feedback 的 vote 必须是 {'、'.join(FEEDBACK_VOTES)} 之一")
+        if not isinstance(reason, str) or not isinstance(source, str):
+            raise ValueError("memory_feedback 的 reason 和 source 必须是字符串")
+        return record_note_feedback(path, vote, reason=reason, source=source)
     if name == "memory_health":
         return health_report(
             sample_limit=bounded_int(arguments.get("sample_limit"), 20, 1, 100, "sample_limit"),

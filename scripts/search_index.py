@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import fcntl
 import json
 import os
@@ -13,13 +14,50 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 SEARCH_EXCERPT_CHARS = 1200
-INDEX_SCHEMA_VERSION = 3
+INDEX_SCHEMA_VERSION = 4
 DEFAULT_CANDIDATE_LIMIT = 2000
 MAX_CANDIDATE_BATCHES = 4
 TEST_FIXTURE_TYPES = ("test-fixture", "test_fixture")
 VALIDATION_FIXTURE_TYPES = ("validation", *TEST_FIXTURE_TYPES)
 CANONICAL_FIXTURE_TYPES = frozenset({"validation", "test-fixture"})
 _DISABLE_CJK_FRAGMENTS = False
+FEEDBACK_SCORES = {"helpful": 3, "outdated": -5, "irrelevant": -5}
+_ISO_FRACTION = re.compile(r"[.,](\d+)(?=[+-]|Z$|$)")
+_ISO_SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
+
+
+def note_is_expired(value: Any, now: dt.datetime) -> bool:
+    if not isinstance(value, str) or not (value := value.strip()):
+        return False
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return now.date() > dt.date.fromisoformat(value)
+        # Python 3.9 only accepts colon offsets and 3 or 6 fractional digits.
+        value = value[:10] + _ISO_SHORT_OFFSET.sub(
+            lambda part: part[1] + ":" + (part[2] or "00"), value[10:],
+        )
+        value = _ISO_FRACTION.sub(lambda part: "." + part[1][:6].ljust(6, "0"), value)
+        cutoff = dt.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return (now if cutoff.tzinfo is not None else now.replace(tzinfo=None)) > cutoff
+
+
+def is_user_overview(metadata: dict[str, Any]) -> bool:
+    pinned = str(metadata.get("pinned") or "").strip().casefold()
+    return str(metadata.get("scope") or "").strip().casefold() == "user" and (
+        str(metadata.get("context_role") or "").strip().casefold() == "user-overview"
+        or pinned in {"true", "1", "yes", "on"}
+    )
+
+
+def is_model_extracted(metadata: dict[str, Any]) -> bool:
+    return (
+        metadata.get("managed_by") == "akb-distiller"
+        or metadata.get("source") == "gemini-distiller"
+        or metadata.get("evidence_level") == "model-extracted"
+        or any(str(metadata.get(key) or "").strip() for key in ("extracted_by", "source_session"))
+    )
 
 
 def normalize_type_token(value: Any) -> str:
@@ -653,10 +691,13 @@ def _ensure_schema(conn: sqlite3.Connection, vault: Path) -> bool:
                 project_path TEXT NOT NULL,
                 scope TEXT NOT NULL,
                 overview INTEGER NOT NULL,
+                user_overview INTEGER NOT NULL,
                 display_project TEXT NOT NULL,
                 note_type TEXT NOT NULL,
                 memory_type TEXT NOT NULL,
                 status TEXT NOT NULL,
+                valid_to TEXT NOT NULL,
+                model_extracted INTEGER NOT NULL,
                 source TEXT NOT NULL,
                 managed_by TEXT NOT NULL,
                 tags TEXT NOT NULL,
@@ -965,10 +1006,11 @@ def _apply_index_delta(
                 resolved_pp = str(Path(project_path).expanduser().resolve())
             except (OSError, RuntimeError):
                 resolved_pp = ""
-        scope = str(clean_meta.get("scope") or "")
+        scope = str(clean_meta.get("scope") or "").strip().casefold()
         note_type = normalize_type_token(clean_meta.get("type"))
         memory_type = normalize_type_token(clean_meta.get("memory_type"))
         status = str(clean_meta.get("status") or "active")
+        valid_to = str(clean_meta.get("valid_to") or "")
         source = str(clean_meta.get("source") or "")
         managed_by = str(clean_meta.get("managed_by") or "")
         tags = str(clean_meta.get("tags") or "")
@@ -980,8 +1022,9 @@ def _apply_index_delta(
         updates.append((
             relative, info.st_mtime_ns, info.st_size, info.st_mtime, title, project, resolved_pp, scope,
             clean_meta.get("context_role") == "project-overview" or clean_meta.get("project_overview") is True,
+            is_user_overview(clean_meta),
             (project.strip() or (Path(project_path).name if project_path else "")).casefold(),
-            note_type, memory_type, status, source, managed_by, tags, excerpt,
+            note_type, memory_type, status, valid_to, is_model_extracted(clean_meta), source, managed_by, tags, excerpt,
             meta_json, links_json, haystack,
         ))
         if fts5:
@@ -998,13 +1041,14 @@ def _apply_index_delta(
         conn.executemany("DELETE FROM notes WHERE id=?", [(note_id,) for note_id in stale])
         conn.executemany(
             """INSERT INTO notes (
-                relative, mtime_ns, size, modified, title, project, project_path, scope, overview,
-                display_project, note_type, memory_type, status, source, managed_by, tags,
+                relative, mtime_ns, size, modified, title, project, project_path, scope, overview, user_overview,
+                display_project, note_type, memory_type, status, valid_to, model_extracted, source, managed_by, tags,
                 excerpt, metadata_json, wikilinks_json, haystack
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(relative) DO UPDATE SET mtime_ns=excluded.mtime_ns, size=excluded.size,
                 modified=excluded.modified, title=excluded.title, project=excluded.project,
                 project_path=excluded.project_path, scope=excluded.scope, overview=excluded.overview,
+                user_overview=excluded.user_overview, valid_to=excluded.valid_to, model_extracted=excluded.model_extracted,
                 display_project=excluded.display_project, note_type=excluded.note_type,
                 memory_type=excluded.memory_type, status=excluded.status, source=excluded.source,
                 managed_by=excluded.managed_by, tags=excluded.tags, excerpt=excluded.excerpt,
@@ -1093,6 +1137,8 @@ def _candidate_filters(
     include_inactive: bool,
     include_sessions: bool,
     has_query: bool,
+    user_overview_only: bool,
+    has_feedback: bool,
 ) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -1108,6 +1154,9 @@ def _candidate_filters(
 
     if not include_inactive:
         clauses.append("n.status NOT IN ('superseded', 'revoked', 'conflict', 'ignored', 'pending')")
+        clauses.append("(n.valid_to = '' OR NOT akb_expired(n.valid_to))")
+        if has_feedback:
+            clauses.append("(NOT n.model_extracted OR akb_feedback(n.relative) >= 0)")
     requested = normalize_type_token(memory_type)
     if requested in CANONICAL_FIXTURE_TYPES:
         clauses.append("(n.note_type = ? OR n.memory_type = ?)")
@@ -1120,7 +1169,9 @@ def _candidate_filters(
             params.append(requested)
     if not include_sessions:
         clauses.append("n.note_type != 'session-evidence'")
-    if resolved_project_path is not None:
+    if user_overview_only:
+        clauses.append("n.user_overview = 1")
+    elif resolved_project_path is not None:
         if has_query:
             clauses.append(
                 "(n.project_path = ? OR (n.scope = 'user' AND n.display_project = '' AND n.project_path = ''))"
@@ -1173,7 +1224,7 @@ def _text_candidate_batches(
     candidate_limit: int,
     max_batches: int = MAX_CANDIDATE_BATCHES,
 ) -> Iterator[list[tuple[Any, ...]]]:
-    fields = "n.id, n.relative, n.modified, n.title, n.project, n.overview, n.haystack"
+    fields = "n.id, n.relative, n.modified, n.title, n.project, n.overview, n.haystack, n.model_extracted"
     if not fts5:
         yield conn.execute(f"SELECT {fields} FROM notes n WHERE {filter_sql}", params).fetchall()
         return
@@ -1245,6 +1296,7 @@ def _rank_candidate_batches(
     candidate_limit: int,
     page_size: int,
     max_batches: int = MAX_CANDIDATE_BATCHES,
+    feedback_scores: dict[str, int] | None = None,
 ) -> Iterator[list[tuple[int, int]]]:
     if parsed_query["raw"]:
         seen_ids: set[int] = set()
@@ -1252,7 +1304,7 @@ def _rank_candidate_batches(
             conn, fts5, parsed_query, filter_sql, params, candidate_limit, max_batches=max_batches,
         ):
             ranked = []
-            for note_id, relative, modified, title, project, overview, haystack in batch_rows:
+            for note_id, relative, modified, title, project, overview, haystack, model_extracted in batch_rows:
                 if note_id in seen_ids:
                     continue
                 seen_ids.add(note_id)
@@ -1262,6 +1314,8 @@ def _rank_candidate_batches(
                     parsed_query=parsed_query, project_lower=project_lower, prefixes=prefixes,
                 )
                 if score > 0:
+                    delta = (feedback_scores or {}).get(relative, 0)
+                    score += max(0, delta) if model_extracted else delta
                     ranked.append((score, modified, relative, note_id))
             if ranked:
                 ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
@@ -1271,6 +1325,10 @@ def _rank_candidate_batches(
     # Empty queries need only metadata. Page in final rank order so publication
     # checks can reject any number of stale rows without losing valid results.
     conn.create_function("akb_lower", 1, str.lower, deterministic=True)
+    feedback_sql = ""
+    if feedback_scores:
+        feedback_sql = """+ CASE WHEN n.model_extracted THEN max(akb_feedback(n.relative), 0)
+                                  ELSE akb_feedback(n.relative) END"""
     for offset in range(0, 2**63 - 1, page_size):
         batch = conn.execute(
             f"""SELECT n.id, 1 +
@@ -1279,7 +1337,7 @@ def _rank_candidate_batches(
                          WHEN instr(n.relative, ?) = 1 THEN 7
                          WHEN instr(n.relative, ?) = 1 THEN -1 ELSE 0 END +
                     CASE WHEN ? != '' AND akb_lower(trim(n.project)) = ? THEN 8 ELSE 0 END +
-                    CASE WHEN ? != '' AND n.overview THEN 4 ELSE 0 END AS score
+                    CASE WHEN ? != '' AND n.overview THEN 4 ELSE 0 END {feedback_sql} AS score
                 FROM notes n WHERE {filter_sql}
                 ORDER BY score DESC, n.modified DESC, n.relative
                 LIMIT ? OFFSET ?""",
@@ -1353,6 +1411,9 @@ def query_candidate_batches(
     max_batches: int = MAX_CANDIDATE_BATCHES,
     page_size: int = 8,
     vault: Path | None = None,
+    now: dt.datetime | None = None,
+    user_overview_only: bool = False,
+    feedback_scores: dict[str, int] | None = None,
 ) -> Iterator[Iterator[dict[str, Any]]]:
     """Yield per-batch candidate iterators while keeping the read connection open."""
     effective_limit = _effective_candidate_limit(candidate_limit)
@@ -1361,13 +1422,18 @@ def query_candidate_batches(
         _verify_owner(conn, vault)
         assert conn is not None
         conn.create_function("akb_casefold", 1, str.casefold, deterministic=True)
+        as_of = now if now is not None else dt.datetime.now().astimezone()
+        conn.create_function("akb_expired", 1, lambda value: note_is_expired(value, as_of), deterministic=True)
+        if feedback_scores:
+            conn.create_function("akb_feedback", 1, lambda relative: feedback_scores.get(relative, 0), deterministic=True)
         filter_sql, params = _candidate_filters(
             directories, project_lower, resolved_project_path, memory_type,
-            include_inactive, include_sessions, has_query,
+            include_inactive, include_sessions, has_query, user_overview_only, bool(feedback_scores),
         )
         for batch_idx, ranked_batch in enumerate(_rank_candidate_batches(
             conn, fts5, parsed_query, prefixes, project_lower,
             filter_sql, params, effective_limit, page_size, max_batches=max_batches,
+            feedback_scores=feedback_scores,
         )):
             hydrate_page = max(page_size, 64) if (has_query and batch_idx >= 1) else page_size
             yield _hydrate_ranked_batch(conn, ranked_batch, hydrate_page)

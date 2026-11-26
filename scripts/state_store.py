@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 
 SCHEMA_VERSION = 1
+FEEDBACK_VOTES = ("helpful", "outdated", "irrelevant", "clear")
 _SCHEMA = (
     "CREATE TABLE documents (namespace TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(namespace,key))",
     "CREATE TABLE jobs (namespace TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('queue','failed')), key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(namespace,kind,key))",
@@ -198,6 +199,32 @@ class StateStore:
         finally:
             connection.rollback()
             connection.close()
+
+    def record_note_feedback(
+        self, vault_root: Path, relative: str, vote: str, *, reason: str = "", source: str = "",
+    ) -> dict[str, Any]:
+        if vote not in FEEDBACK_VOTES:
+            raise ValueError(f"反馈 vote 必须是 {'、'.join(FEEDBACK_VOTES)} 之一")
+        namespace = "feedback:" + str(Path(vault_root).resolve())
+        with self.transaction() as transaction:
+            if vote == "clear":
+                transaction.delete_document(namespace, relative)
+                return {"path": relative, "vote": vote}
+            entry = {"vote": vote, "reason": reason, "source": source}
+            transaction.put_document(namespace, relative, entry)
+            return {"path": relative, **entry}
+
+    def get_feedback_map(self, vault_root: Path) -> dict[str, dict[str, Any]]:
+        namespace = "feedback:" + str(Path(vault_root).resolve())
+        with self.read() as transaction:
+            if transaction is None:
+                return {}
+            return {
+                key: _decode(payload)
+                for key, payload in transaction.connection.execute(
+                    "SELECT key,payload FROM documents WHERE namespace=?", (namespace,),
+                )
+            }
 
     def import_json_jobs(self, namespace: str, legacy_dir: Path) -> dict[str, Any]:
         legacy_dir = Path(legacy_dir).resolve()
