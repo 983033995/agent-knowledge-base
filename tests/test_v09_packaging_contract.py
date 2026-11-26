@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import re
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import akb_schema  # noqa: E402
+import check_distribution  # noqa: E402
+
+REQUIRED_WHEEL_CONTENT = "\n".join(sorted(check_distribution.REQUIRED_WHEEL_FILES))
+
+
+class VersionSourceTests(unittest.TestCase):
+    """The three declarations must agree with each other, never a literal."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def write_versions(self, project: str, init: str, schema: str) -> None:
+        (self.root / "pyproject.toml").write_text(
+            '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n\n'
+            '[project]\nname = "demo-package"\nversion = "%s"\ndescription = "demo"\n\n'
+            "[tool.setuptools]\ninclude-package-data = false\n" % project,
+            encoding="utf-8",
+        )
+        (self.root / "__init__.py").write_text('__version__ = "%s"\n' % init, encoding="utf-8")
+        scripts = self.root / "scripts"
+        scripts.mkdir(exist_ok=True)
+        (scripts / "akb_schema.py").write_text(
+            'PACKAGE_VERSION = "%s"\n' % schema, encoding="utf-8",
+        )
+
+    def test_matching_triplet_returns_the_shared_version(self) -> None:
+        self.write_versions("1.4.2", "1.4.2", "1.4.2")
+        self.assertEqual(check_distribution.assert_version_consistency(self.root), "1.4.2")
+        self.assertEqual(check_distribution.read_versions(self.root), {
+            "pyproject.toml": "1.4.2",
+            "__init__.py": "1.4.2",
+            "scripts/akb_schema.py": "1.4.2",
+        })
+
+    def test_init_drift_is_rejected_with_all_three_sources(self) -> None:
+        self.write_versions("1.4.2", "1.4.1", "1.4.2")
+        with self.assertRaises(ValueError) as raised:
+            check_distribution.assert_version_consistency(self.root)
+        message = str(raised.exception)
+        self.assertIn("三处版本号必须完全一致", message)
+        self.assertIn("1.4.2", message)
+        self.assertIn("1.4.1", message)
+
+    def test_schema_drift_is_rejected(self) -> None:
+        self.write_versions("2.0.0", "2.0.0", "2.0.1")
+        with self.assertRaisesRegex(ValueError, r"三处版本号必须完全一致.*akb_schema"):
+            check_distribution.assert_version_consistency(self.root)
+
+    def test_missing_version_source_is_reported(self) -> None:
+        self.write_versions("2.0.0", "2.0.0", "2.0.0")
+        (self.root / "scripts" / "akb_schema.py").write_text("# no version\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "PACKAGE_VERSION"):
+            check_distribution.assert_version_consistency(self.root)
+
+    def test_legacy_helper_still_enforces_consistency(self) -> None:
+        self.write_versions("3.1.0", "3.1.0", "3.0.9")
+        with self.assertRaisesRegex(ValueError, "三处版本号必须完全一致"):
+            check_distribution.assert_root_version_matches(self.root)
+
+    def test_repository_declarations_agree_without_literal_versions(self) -> None:
+        version = check_distribution.assert_version_consistency(ROOT)
+        self.assertEqual(version, akb_schema.PACKAGE_VERSION)
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertRegex(
+            pyproject, r'(?m)^version = "%s"$' % re.escape(akb_schema.PACKAGE_VERSION),
+        )
+        init_py = (ROOT / "__init__.py").read_text(encoding="utf-8")
+        self.assertIn('__version__ = "%s"' % akb_schema.PACKAGE_VERSION, init_py)
+
+
+class PackagingConfigTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def write_pyproject(self, include_package_data: bool = True) -> None:
+        block = "include-package-data = false\n" if include_package_data else ""
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname = "demo-package"\nversion = "1.0.0"\n\n'
+            "[tool.setuptools]\npackages = [\"akb_runtime\"]\n" + block,
+            encoding="utf-8",
+        )
+
+    def test_manifest_must_exclude_every_present_private_directory(self) -> None:
+        self.write_pyproject()
+        for name in ("vault", ".distiller", ".poly-swarm"):
+            (self.root / name).mkdir()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text("include README.md\n", encoding="utf-8")
+        with self.assertRaises(ValueError) as raised:
+            check_distribution.check_packaging_config(self.root)
+        message = str(raised.exception)
+        for expected in ("vault/", ".distiller/", ".poly-swarm/", "config.json"):
+            self.assertIn(expected, message)
+
+    def test_explicit_exclusions_satisfy_the_contract(self) -> None:
+        self.write_pyproject()
+        for name in ("vault", ".distiller", ".poly-swarm", ".codegraph", ".workbuddy"):
+            (self.root / name).mkdir()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "include README.md\n"
+            "recursive-exclude vault *\n"
+            "recursive-exclude .distiller *\n"
+            "recursive-exclude .poly-swarm *\n"
+            "recursive-exclude .codegraph *\n"
+            "recursive-exclude .workbuddy *\n"
+            "exclude config.json distiller.json\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(check_distribution.check_packaging_config(self.root))
+
+    def test_absent_hidden_state_does_not_require_a_rule(self) -> None:
+        self.write_pyproject()
+        (self.root / "MANIFEST.in").write_text("include README.md\n", encoding="utf-8")
+        self.assertIsNone(check_distribution.check_packaging_config(self.root))
+
+    def test_package_data_sweep_must_be_disabled(self) -> None:
+        self.write_pyproject(include_package_data=False)
+        (self.root / "MANIFEST.in").write_text("include README.md\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "include-package-data"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_repository_manifest_excludes_tracked_private_state(self) -> None:
+        self.assertIsNone(check_distribution.check_packaging_config(ROOT))
+
+
+class ArtifactTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "dist").mkdir()
+
+    def write_wheel(self, extra: "dict" = None, omit_required: bool = False) -> Path:
+        wheel = self.root / "dist" / "demo_package-1.0.0-py3-none-any.whl"
+        contents = {} if omit_required else {
+            name: "placeholder\n" for name in check_distribution.REQUIRED_WHEEL_FILES
+        }
+        contents.update(extra or {})
+        with zipfile.ZipFile(str(wheel), "w") as archive:
+            for name, payload in contents.items():
+                archive.writestr(name, payload)
+        return wheel
+
+    def write_sdist(self, members: "dict") -> Path:
+        sdist = self.root / "dist" / "demo_package-1.0.0.tar.gz"
+        with tarfile.open(str(sdist), "w:gz") as archive:
+            for name, payload in members.items():
+                data = payload.encode("utf-8") if isinstance(payload, str) else payload
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return sdist
+
+    def test_wheel_rejects_runtime_state_and_private_config(self) -> None:
+        cases = (
+            ("akb_runtime/runtime/state.sqlite3", ".sqlite3"),
+            ("akb_runtime/runtime/notes.lock", ".lock"),
+            ("akb_runtime/config.json", "本机配置"),
+            ("akb_runtime/distiller.json", "本机配置"),
+            ("akb_runtime/.distiller/queue.json", "私有或运行态目录"),
+            ("akb_runtime/.poly-swarm/worktrees/x.md", "私有或运行态目录"),
+            ("akb_runtime/vault/note.md", "私有或运行态目录"),
+            ("akb_runtime/tests/test_leak.py", "tests"),
+        )
+        for name, expected in cases:
+            with self.subTest(name=name):
+                wheel = self.write_wheel(extra={name: "x\n"})
+                with self.assertRaises(ValueError) as raised:
+                    check_distribution.assert_artifact_clean(wheel)
+                self.assertIn(expected, str(raised.exception))
+                wheel.unlink()
+
+    def test_wheel_rejects_embedded_private_paths(self) -> None:
+        leaked = str(Path("/") / "Users" / "example" / "vault" / "note.md")
+        wheel = self.write_wheel(extra={
+            "akb_runtime/scripts/leak.py": 'PATH = "%s"\n' % leaked,
+        })
+        with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+            check_distribution.assert_artifact_clean(wheel)
+
+    def test_wheel_missing_runtime_files_is_rejected(self) -> None:
+        wheel = self.write_wheel(omit_required=True, extra={"akb_runtime/__init__.py": "\n"})
+        with self.assertRaisesRegex(ValueError, "缺少运行时文件"):
+            check_distribution.assert_artifact_clean(wheel)
+
+    def test_clean_wheel_passes_and_is_counted(self) -> None:
+        wheel = self.write_wheel(extra={"akb_runtime/README.md": "safe\n"})
+        self.assertIsNone(check_distribution.assert_artifact_clean(wheel))
+        self.assertEqual(check_distribution.check_artifacts(self.root), 1)
+
+    def test_sdist_rejects_private_state_but_allows_tests(self) -> None:
+        dirty = self.write_sdist({
+            "demo_package-1.0.0/README.md": "safe\n",
+            "demo_package-1.0.0/vault/note.md": "secret\n",
+        })
+        with self.assertRaisesRegex(ValueError, "私有或运行态目录"):
+            check_distribution.assert_artifact_clean(dirty)
+        dirty.unlink()
+
+        clean = self.write_sdist({
+            "demo_package-1.0.0/README.md": "safe\n",
+            "demo_package-1.0.0/tests/test_demo.py": "pass\n",
+            "demo_package-1.0.0/scripts/akb.py": "pass\n",
+        })
+        self.assertIsNone(check_distribution.assert_artifact_clean(clean))
+
+    def test_missing_dist_directory_is_not_an_error(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.assertEqual(check_distribution.check_artifacts(empty), 0)
+
+    def test_wheel_required_but_only_sdist_present(self) -> None:
+        self.write_sdist({"demo_package-1.0.0/README.md": "safe\n"})
+        with self.assertRaisesRegex(ValueError, "Expected at least one wheel"):
+            check_distribution.check_artifacts(self.root)
+
+
+class WorkflowContractTests(unittest.TestCase):
+
+    def workflow_text(self) -> str:
+        return (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    def job_block(self, text: str, name: str) -> str:
+        match = re.search(r"(?ms)^  %s:\s*$\n(.*?)(?=^  \S|\Z)" % re.escape(name), text)
+        self.assertIsNotNone(match, "缺少 CI job: " + name)
+        return match.group(1)
+
+    def test_linux_job_is_retained(self) -> None:
+        text = self.workflow_text()
+        self.assertIn("ubuntu-latest", text)
+        self.assertIn("scripts/run_tests.py", self.job_block(text, "test"))
+
+    def test_macos_job_covers_python_matrix_node_and_full_verification(self) -> None:
+        block = self.job_block(self.workflow_text(), "macos")
+        self.assertIn("macos-latest", block)
+        self.assertIn('"3.9"', block)
+        self.assertTrue('"3.13"' in block or '"3.14"' in block)
+        self.assertIn('node-version: "22"', block)
+        for script in (
+            "scripts/run_tests.py",
+            "scripts/validate_lifecycle.py",
+            "scripts/retrieval_benchmark.py",
+            "scripts/check_distribution.py",
+        ):
+            self.assertIn(script, block)
+
+
+if __name__ == "__main__":
+    unittest.main()
