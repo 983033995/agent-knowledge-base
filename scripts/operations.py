@@ -173,6 +173,7 @@ def runtime_report() -> dict[str, Any]:
         components["distiller"] = {key: status[key] for key in (
             "enabled", "model", "backend", "queue", "failed", "unique_failed_notes", "legacy_failed_entries",
             "worker_alive", "next_not_before", "failed_by_error", "oldest_failed_at", "latest_failed_at",
+            "endpoints", "worker_mode", "worker_state", "last_error",
         ) if key in status}
         failure_audit = failure_audit_report()
         components["distiller"]["failure_audit"] = failure_audit

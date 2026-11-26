@@ -2175,7 +2175,17 @@ def cmd_distill_status(_: argparse.Namespace) -> int:
 def cmd_distill_retry(args: argparse.Namespace) -> int:
     from distiller import retry_failed
 
-    print(json.dumps(retry_failed(dry_run=args.dry_run, error_contains=args.error_contains, limit=args.limit), ensure_ascii=False, indent=2))
+    print(json.dumps(retry_failed(
+        dry_run=args.dry_run, error_contains=args.error_contains, limit=args.limit,
+        **({"note_contains": args.note_contains} if args.note_contains else {}),
+    ), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_distill_prune(args: argparse.Namespace) -> int:
+    from distiller import prune_failed
+
+    print(json.dumps(prune_failed(dry_run=args.dry_run), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2317,8 +2327,13 @@ def build_parser() -> argparse.ArgumentParser:
     distill_retry = subparsers.add_parser("distill-retry")
     distill_retry.add_argument("--dry-run", action="store_true")
     distill_retry.add_argument("--error-contains", default="")
+    distill_retry.add_argument("--note", dest="note_contains", default="")
     distill_retry.add_argument("--limit", type=int, default=0)
     distill_retry.set_defaults(func=cmd_distill_retry)
+
+    distill_prune = subparsers.add_parser("distill-prune")
+    distill_prune.add_argument("--dry-run", action="store_true")
+    distill_prune.set_defaults(func=cmd_distill_prune)
 
     hook = subparsers.add_parser("hook")
     hook.add_argument("event", choices=("session-start", "stop", "session-end"))

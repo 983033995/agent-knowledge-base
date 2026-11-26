@@ -84,6 +84,11 @@ TRANSIENT_ERROR_MARKERS = (
 BACKOFF_SECONDS = (30, 120, 600, 1800)
 
 
+def _normalize_endpoint(raw: str) -> str:
+    endpoint = raw.strip()
+    return endpoint + "/chat/completions" if endpoint.endswith("/v1") else endpoint
+
+
 def load_settings() -> dict[str, Any]:
     settings: dict[str, Any] = {}
     config_path = Path(os.environ.get("AKB_DISTILLER_CONFIG", str(CONFIG_PATH))).expanduser()
@@ -99,13 +104,24 @@ def load_settings() -> dict[str, Any]:
             f"提炼器模型被改成 {model!r}；为避免影响正常对话，只允许固定模型 {FIXED_MODEL!r}"
         )
 
-    endpoint = str(
-        os.environ.get("AKB_DISTILLER_ENDPOINT")
-        or settings.get("endpoint")
-        or DEFAULT_ENDPOINT
-    ).strip()
-    if endpoint.endswith("/v1"):
-        endpoint += "/chat/completions"
+    env_endpoints = os.environ.get("AKB_DISTILLER_ENDPOINTS", "").strip()
+    env_endpoint = os.environ.get("AKB_DISTILLER_ENDPOINT", "").strip()
+    if env_endpoints:
+        try:
+            raw_endpoints = json.loads(env_endpoints)
+        except json.JSONDecodeError:
+            raw_endpoints = env_endpoints.split(",")
+        if not isinstance(raw_endpoints, list):
+            raw_endpoints = []
+    elif env_endpoint:
+        raw_endpoints = [env_endpoint]
+    else:
+        configured = settings.get("endpoints")
+        raw_endpoints = [*configured] if isinstance(configured, list) else []
+        raw_endpoints.append(str(settings.get("endpoint") or ""))
+    endpoints = list(dict.fromkeys(
+        _normalize_endpoint(raw) for raw in raw_endpoints if isinstance(raw, str) and raw.strip()
+    )) or [DEFAULT_ENDPOINT]
 
     state_dir_value = (
         os.environ.get("AKB_DISTILLER_STATE_DIR")
@@ -121,7 +137,8 @@ def load_settings() -> dict[str, Any]:
             os.environ.get("AKB_DISTILLER_ENABLED"),
             truthy(settings.get("enabled"), True),
         ),
-        "endpoint": endpoint,
+        "endpoint": endpoints[0],
+        "endpoints": endpoints,
         "model": FIXED_MODEL,
         "max_attempts": _max_attempts_value(settings.get("max_attempts")),
         "auth_command": str(
@@ -1047,7 +1064,7 @@ def request_model(
     settings: dict[str, Any],
     snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Call Gemini with an immutable claim snapshot when one is supplied.
+    """Call the fixed model with an immutable claim snapshot when one is supplied.
 
     ``process_entry`` retains the two-argument call shape for existing mock
     callables by placing its snapshot in a private, in-memory settings field.
@@ -1103,25 +1120,38 @@ def request_model(
         "max_tokens": int(settings["max_output_tokens"]),
         "stream": False,
     }
-    request = Request(
-        str(settings["endpoint"]),
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {auth_token(settings)}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=float(settings["timeout_seconds"])) as response:
-            raw_response = response.read().decode("utf-8", errors="replace")
-    except HTTPError as exc:
-        detail, retry_after = _extract_http_error_detail(exc)
-        message = f"CLIProxyAPI 返回 HTTP {exc.code}：{detail}" if detail else f"CLIProxyAPI 返回 HTTP {exc.code}"
-        raise DistillerError(message, retry_after=retry_after) from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise DistillerError(f"CLIProxyAPI 请求失败：{exc}") from exc
+    token = auth_token(settings)
+    candidates = list(settings.get("endpoints") or [str(settings["endpoint"])])
+    request_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for idx, url in enumerate(candidates):
+        request = Request(
+            url,
+            data=request_body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=float(settings["timeout_seconds"])) as response:
+                raw_response = response.read().decode("utf-8", errors="replace")
+            break
+        except HTTPError as exc:
+            detail, retry_after = _extract_http_error_detail(exc)
+            message = f"CLIProxyAPI 返回 HTTP {exc.code}：{detail}" if detail else f"CLIProxyAPI 返回 HTTP {exc.code}"
+            error = DistillerError(message, retry_after=retry_after)
+            if idx + 1 < len(candidates) and exc.code in {401, 403, 404, 502, 503, 504}:
+                log_line(settings, f"提炼端点 {url} 返回 HTTP {exc.code}，切换备用端点")
+                continue
+            raise error from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            error = DistillerError(f"CLIProxyAPI 请求失败：{exc}")
+            if idx + 1 < len(candidates):
+                log_line(settings, f"提炼端点 {url} 连接失败，切换备用端点")
+                continue
+            raise error from exc
 
     try:
         response_data = json.loads(raw_response)
@@ -2133,10 +2163,15 @@ def collect_status() -> dict[str, Any]:
             last_errors.append(sample)
     worker_pid = _lock_pid(worker_lock_path)
     worker_alive = worker_pid is not None and _pid_alive(worker_pid)
+    worker_state = (
+        "disabled" if not settings["enabled"] else "running" if worker_alive
+        else "queued_without_worker" if queue_entries else "idle"
+    )
     return {
         "enabled": settings["enabled"],
         "model": FIXED_MODEL,
         "endpoint": settings["endpoint"],
+        "endpoints": list(settings.get("endpoints") or [settings["endpoint"]]),
         "queue": len(queue_entries),
         "failed": len(failed_entries),
         "unique_failed_inputs": len(failed_inputs),
@@ -2148,6 +2183,8 @@ def collect_status() -> dict[str, Any]:
         "latest_failed_at": max(failed_times).isoformat() if failed_times else None,
         "unknown_failed_at": unknown_failed_at,
         "worker_alive": worker_alive,
+        "worker_mode": "on_demand",
+        "worker_state": worker_state,
         "worker_pid": worker_pid if worker_alive else None,
         "max_attempts": max_attempts(settings),
         "next_not_before": next_not_before,
@@ -2185,7 +2222,9 @@ def _retry_input(entry: dict[str, Any]) -> tuple[tuple[str, str, str] | None, st
     return (str(note), current_hash, current_context), ""
 
 
-def retry_failed(*, dry_run: bool = False, error_contains: str = '', limit: int = 0) -> dict[str, Any]:
+def retry_failed(
+    *, dry_run: bool = False, error_contains: str = "", note_contains: str = "", limit: int = 0,
+) -> dict[str, Any]:
     """Plan read-only, then recheck selected evidence under queue -> note locks.
 
     Selection counts distinct live (note, body, context) inputs, not records.
@@ -2200,8 +2239,10 @@ def retry_failed(*, dry_run: bool = False, error_contains: str = '', limit: int 
     skipped = dict.fromkeys(("filtered_out", "stale", "already_succeeded", "missing_input", "read_failed", "queue_conflict", "limit", "changed"), 0)
     groups: dict[tuple[str, str, str], list[tuple[str, dict[str, Any]]]] = {}
     needle = error_contains.casefold()
+    note_needle = note_contains.strip().casefold()
     for key, entry in failed_entries:
-        if needle not in str(entry.get("last_error") or "").casefold():
+        if (needle not in str(entry.get("last_error") or "").casefold()
+                or note_needle not in str(entry.get("note") or "").casefold()):
             skipped["filtered_out"] += 1
             continue
         identity, reason = _retry_input(entry)
@@ -2222,7 +2263,7 @@ def retry_failed(*, dry_run: bool = False, error_contains: str = '', limit: int 
         "selected_inputs": len(selected),
         "selected_failure_records": sum(len(records) for _, records in selected),
         "skipped": skipped,
-        "filters": {"error_contains": bool(error_contains), "limit": limit},
+        "filters": {"error_contains": bool(error_contains), "note_contains": bool(note_needle), "limit": limit},
         "moved": 0,
         "worker_started": False,
     }
@@ -2248,7 +2289,9 @@ def retry_failed(*, dry_run: bool = False, error_contains: str = '', limit: int 
                     matching = []
                     for key, snapshot in records:
                         current = _get_job(settings, "failed", key)
-                        if current != snapshot or needle not in str((current or {}).get("last_error") or "").casefold():
+                        if current is not None and note_needle not in str(current.get("note") or "").casefold():
+                            skipped["filtered_out"] += 1
+                        elif current != snapshot or needle not in str((current or {}).get("last_error") or "").casefold():
                             skipped["changed"] += 1
                         else:
                             matching.append((key, current))
@@ -2293,6 +2336,53 @@ def retry_failed(*, dry_run: bool = False, error_contains: str = '', limit: int 
     return {**collect_status(), **report}
 
 
+def prune_failed(*, dry_run: bool = False) -> dict[str, Any]:
+    """Remove a failure only when the same recorded input later succeeded."""
+    settings = load_settings()
+    _, failed_entries, _ = _read_queue_state(settings)
+    skipped = dict.fromkeys(("current", "legacy", "stale", "missing_input", "read_failed", "changed"), 0)
+    eligible = []
+    for key, entry in failed_entries:
+        _, reason = _retry_input(entry)
+        if reason in {"", "already_succeeded"} and (
+            not _entry_input_hash(entry) or not _entry_input_context_hash(entry)
+        ):
+            # A hashless failure cannot be tied to a later success on the note.
+            reason = "legacy"
+        if reason == "already_succeeded":
+            eligible.append((key, entry))
+        else:
+            skipped[reason or "current"] += 1
+    report = {"dry_run": dry_run, "eligible_records": len(eligible), "pruned": 0, "skipped": skipped}
+    if dry_run:
+        return report
+
+    _migrate_queue(settings)
+    with queue_state_lock(settings):
+        for key, snapshot in eligible:
+            transition_started = False
+            try:
+                path = Path(str(snapshot["note"]).strip()).expanduser()
+                note_path = path.resolve()
+                with note_lock(note_path):
+                    current = _get_job(settings, "failed", key)
+                    if current != snapshot or path.resolve() != note_path:
+                        skipped["changed"] += 1
+                        continue
+                    _, reason = _retry_input({**current, "note": str(note_path)})
+                    if reason != "already_succeeded":
+                        skipped[reason or "current"] += 1
+                        continue
+                    transition_started = True
+                    _delete_job(settings, "failed", key)
+                    report["pruned"] += 1
+            except (OSError, ValueError, UnicodeError):
+                if transition_started:
+                    raise
+                skipped["read_failed"] += 1
+    return {**collect_status(), **report}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="后台 Gemini Agent 知识提炼器")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2310,9 +2400,19 @@ def build_parser() -> argparse.ArgumentParser:
     retry_parser = subparsers.add_parser("retry-failed")
     retry_parser.add_argument("--dry-run", action="store_true")
     retry_parser.add_argument("--error-contains", default="")
+    retry_parser.add_argument("--note", dest="note_contains", default="")
     retry_parser.add_argument("--limit", type=int, default=0)
     retry_parser.set_defaults(
-        func=lambda args: print(json.dumps(retry_failed(dry_run=args.dry_run, error_contains=args.error_contains, limit=args.limit), ensure_ascii=False, indent=2)) or 0
+        func=lambda args: print(json.dumps(retry_failed(
+            dry_run=args.dry_run, error_contains=args.error_contains, limit=args.limit,
+            **({"note_contains": args.note_contains} if args.note_contains else {}),
+        ), ensure_ascii=False, indent=2)) or 0
+    )
+
+    prune_parser = subparsers.add_parser("prune-failed")
+    prune_parser.add_argument("--dry-run", action="store_true")
+    prune_parser.set_defaults(
+        func=lambda args: print(json.dumps(prune_failed(dry_run=args.dry_run), ensure_ascii=False, indent=2)) or 0
     )
     return parser
 
