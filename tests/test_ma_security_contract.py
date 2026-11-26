@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -15,6 +16,7 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import akb  # noqa: E402
+import akb_schema  # noqa: E402
 import check_distribution  # noqa: E402
 import mcp_server  # noqa: E402
 
@@ -239,8 +241,10 @@ class SecurityContractTests(unittest.TestCase):
     def test_root_version_matches_pyproject(self) -> None:
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         init_py = (ROOT / "__init__.py").read_text(encoding="utf-8")
-        self.assertRegex(pyproject, r'(?m)^version = "0\.8\.0"$')
-        self.assertIn('__version__ = "0.8.0"', init_py)
+        self.assertRegex(
+            pyproject, r'(?m)^version = "%s"$' % re.escape(akb_schema.PACKAGE_VERSION),
+        )
+        self.assertIn('__version__ = "%s"' % akb_schema.PACKAGE_VERSION, init_py)
         check_distribution.assert_root_version_matches()
 
     def test_lifecycle_hook_uses_env_python(self) -> None:

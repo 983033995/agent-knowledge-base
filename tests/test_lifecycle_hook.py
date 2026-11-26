@@ -40,6 +40,14 @@ class LifecycleHookTests(unittest.TestCase):
             text=True, capture_output=True, env=self.env, timeout=10,
         )
 
+    def warm_index(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/akb.py"), "search", "", "--limit", "1"],
+            text=True, capture_output=True, env=self.env, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
     def knowledge(self):
         directory = self.vault / "10-技术笔记"
         directory.mkdir(parents=True)
@@ -47,6 +55,7 @@ class LifecycleHookTests(unittest.TestCase):
             f'---\ntitle: fixture\nproject: project\nproject_path: "{self.workspace}"\n---\n项目经验必须保留\n',
             encoding="utf-8",
         )
+        self.warm_index()
 
     def test_subprocess_start_contracts(self):
         self.knowledge()
@@ -177,6 +186,7 @@ class LifecycleHookTests(unittest.TestCase):
             '---\ntitle: VPS 节点概览\nscope: user\n---\nRackNerd 与 Lisa 节点信息\n',
             encoding="utf-8",
         )
+        self.warm_index()
         # Global chat (empty workspacePaths) recalls user-scope note via lastUserInput
         start = self.invoke("antigravity", "start", {
             "conversationId": "conv-g1", "workspacePaths": [], "lastUserInput": "RackNerd VPS",
@@ -227,6 +237,7 @@ class LifecycleHookTests(unittest.TestCase):
             "---\ntitle: 用户记忆\ntype: knowledge\nscope: user\n---\nyyyyusermemory 跨项目经验\n",
             encoding="utf-8",
         )
+        self.warm_index()
         started = self.invoke("cursor", "start", {"workspace_roots": [str(self.workspace)]})
         self.assertEqual(started.returncode, 0, started.stderr)
         self.assertEqual(started.stdout, "")

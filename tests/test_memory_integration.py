@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import akb
+import akb_schema
 import memory_sync
 
 
@@ -149,9 +150,10 @@ class UnifiedIntegrationTests(unittest.TestCase):
                 text=True, capture_output=True, env=env, timeout=10, check=True,
             )
             responses = [json.loads(line) for line in completed.stdout.splitlines()]
-            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.8.0")
+            self.assertEqual(responses[0]["result"]["serverInfo"]["version"], akb_schema.PACKAGE_VERSION)
             names = {tool["name"] for tool in responses[1]["result"]["tools"]}
-            self.assertEqual(len(names), 12)
+            self.assertEqual(len(names), 13)
+            self.assertIn("memory_feedback", names)
             self.assertIn("memory_sync", names)
             result = json.loads(responses[2]["result"]["content"][0]["text"])
             self.assertEqual(result["records"], 0)
