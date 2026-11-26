@@ -245,6 +245,58 @@ class PackagingConfigTests(unittest.TestCase):
         )
         self.assertIsNone(check_distribution.check_packaging_config(self.root))
 
+    def make_private_vault(self) -> None:
+        (self.root / "vault" / "inner").mkdir(parents=True, exist_ok=True)
+        (self.root / "vault" / "note.md").write_text("secret\n", encoding="utf-8")
+        (self.root / "vault" / "inner" / "page.md").write_text("secret\n", encoding="utf-8")
+
+    def test_recursive_include_partial_pattern_reintroduces_directory(self) -> None:
+        self.write_pyproject()
+        self.make_private_vault()
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nrecursive-include vault *.md\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_global_include_reintroduces_directory(self) -> None:
+        self.write_pyproject()
+        self.make_private_vault()
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nglobal-include *.md\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_graft_or_include_subpath_reintroduces_directory(self) -> None:
+        for rule in ("graft vault/inner", "include vault/inner/page.md"):
+            with self.subTest(rule=rule):
+                self.write_pyproject()
+                self.make_private_vault()
+                (self.root / "MANIFEST.in").write_text(
+                    "prune vault\n" + rule + "\n", encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "vault"):
+                    check_distribution.check_packaging_config(self.root)
+
+    def test_synthetic_filelist_replay_catches_reintroduction(self) -> None:
+        self.write_pyproject()
+        self.make_private_vault()
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nrecursive-include vault *.md\n", encoding="utf-8",
+        )
+        leftovers = check_distribution._filelist_leftovers(self.root)
+        if leftovers is None:
+            self.skipTest("FileList 不可用")
+        self.assertIn("vault/note.md", leftovers)
+        self.assertIn("vault/inner/page.md", leftovers)
+
+    def test_repository_filelist_replay_keeps_private_state_out(self) -> None:
+        leftovers = check_distribution._filelist_leftovers(ROOT)
+        if leftovers is None:
+            self.skipTest("FileList 不可用")
+        self.assertEqual(leftovers, [])
+
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))
 

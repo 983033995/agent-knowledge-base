@@ -1,6 +1,8 @@
 """Verify version consistency and reject private data in distributions."""
 from __future__ import annotations
 
+import contextlib
+import io
 from pathlib import Path
 import re
 import tarfile
@@ -149,63 +151,134 @@ def assert_root_version_matches(root: Path = ROOT) -> None:
     assert_version_consistency(root)
 
 
-def _manifest_rules(root: Path) -> "tuple":
-    """Return (directories excluded, files excluded, directories re-included).
-
-    MANIFEST.in commands apply in file order, so a later ``graft`` or
-    ``include <dir>/...`` undoes an earlier ``prune`` or
-    ``recursive-exclude <dir> *``. ``exclude vault`` only removes the entry
-    named ``vault`` and never counts as covering ``vault/note.md``.
-    """
+def _manifest_lines(root: Path) -> "list":
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
         raise ValueError("缺少 MANIFEST.in")
-    excluded_dirs = set()
-    included_dirs = set()
-    excluded_files = set()
-    included_files = set()
-
-    def _reinclude_dir(name: str) -> None:
-        excluded_dirs.discard(name)
-        included_dirs.add(name)
-
+    lines = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _targets_directory(excluded: str, target: str) -> bool:
+    """True when ``target`` would pull content back under ``excluded``."""
+    normalized = target.replace("\\", "/").strip().strip("/")
+    if normalized in ("", ".", "*", "./*"):
+        return True
+    root = normalized.split("/", 1)[0].rstrip("*")
+    if not root or root == ".":
+        return True
+    return (
+        normalized == excluded
+        or normalized.startswith(excluded + "/")
+        or excluded.startswith(normalized + "/")
+        or root == excluded
+    )
+
+
+def _manifest_rules(root: Path = ROOT) -> "tuple":
+    """Replay MANIFEST.in in order and report directories still excluded.
+
+    Commands apply sequentially: ``prune`` or ``recursive-exclude <dir> *``
+    excludes a directory, while any later ``graft``, ``include <dir>/...``,
+    ``recursive-include <dir> <pattern>`` or ``global-include`` can add content
+    back and marks the directory as re-included. ``exclude vault`` only removes
+    the entry named ``vault`` and never covers ``vault/note.md``.
+    """
+    dir_state = {}
+    file_state = {}
+
+    def _include(target: str) -> None:
+        for name in list(dir_state):
+            if _targets_directory(name, target):
+                dir_state[name] = "reintroduced"
+        normalized = target.replace("\\", "/").strip().strip("/")
+        if normalized in ("", ".", "*", "./*"):
+            for name in list(file_state):
+                file_state[name] = "included"
+
+    for line in _manifest_lines(root):
         tokens = [token.strip("'\"") for token in line.split()]
         command = tokens[0].casefold()
         arguments = tokens[1:]
         if command == "prune" and arguments:
-            name = arguments[0].rstrip("/")
-            excluded_dirs.add(name)
-            included_dirs.discard(name)
-        elif command.endswith("-exclude") and len(arguments) > 1:
-            name = arguments[0].rstrip("/")
-            patterns = arguments[1:]
-            if "*" in patterns:
-                excluded_dirs.add(name)
-                included_dirs.discard(name)
-        elif command.endswith("-include") and len(arguments) > 1 and "*" in arguments[1:]:
-            _reinclude_dir(arguments[0].rstrip("/"))
+            name = arguments[0].replace("\\", "/").rstrip("/")
+            dir_state[name] = "excluded"
+        elif command in {"recursive-exclude", "global-exclude"}:
+            if len(arguments) > 1 and "*" in arguments[1:]:
+                dir_state[arguments[0].replace("\\", "/").rstrip("/")] = "excluded"
+            elif command == "global-exclude":
+                for argument in arguments:
+                    file_state[argument] = "excluded"
+        elif command == "global-include":
+            _include("*")
+        elif command in {"recursive-include"} and arguments:
+            _include(arguments[0])
         elif command == "graft" and arguments:
-            _reinclude_dir(arguments[0].rstrip("/"))
-        elif command == "exclude" or command == "global-exclude":
-            excluded_files.update(argument.rstrip("/") for argument in arguments)
-            included_files.difference_update(arguments)
+            _include(arguments[0])
+        elif command == "exclude":
+            for argument in arguments:
+                file_state[argument.rstrip("/")] = "excluded"
         elif command == "include":
             for argument in arguments:
                 target = argument.rstrip("/")
-                if "/" in target:
-                    _reinclude_dir(target.split("/", 1)[0])
+                if "/" in target or target in dir_state or "*" in target:
+                    _include(target)
                 else:
-                    included_files.add(target)
-                    excluded_files.discard(target)
+                    file_state[target] = "included"
 
-    directories = excluded_dirs.difference(included_dirs)
-    reintroduced = excluded_dirs.intersection(included_dirs)
-    files = excluded_files.difference(included_files)
+    directories = {name for name, state in dir_state.items() if state == "excluded"}
+    reintroduced = {name for name, state in dir_state.items() if state == "reintroduced"}
+    files = {name for name, state in file_state.items() if state == "excluded"}
     return directories, files, reintroduced
+
+
+def _synthetic_manifest_files(root: Path) -> "list":
+    names = ["README.md", "pyproject.toml"]
+    for name in MANIFEST_EXCLUDED_DIRECTORIES:
+        if (Path(root) / name).exists():
+            names.extend([name + "/note.md", name + "/inner/page.md"])
+    for name in sorted(FORBIDDEN_NAMES):
+        if (Path(root) / name).is_file():
+            names.append(name)
+    return names
+
+
+def _filelist_leftovers(root: Path = ROOT) -> "object":
+    """Replay MANIFEST.in through FileList in memory; return re-included entries.
+
+    Returns ``None`` when neither distutils nor setuptools provides FileList.
+    """
+    filelist_class = None
+    for module_name in (
+        "distutils.filelist", "setuptools.filelist", "setuptools._distutils.filelist",
+    ):
+        try:
+            module = __import__(module_name, fromlist=["FileList"])
+            filelist_class = module.FileList
+            break
+        except (ImportError, AttributeError):
+            continue
+    if filelist_class is None:
+        return None
+
+    private_prefixes = tuple(name + "/" for name in MANIFEST_EXCLUDED_DIRECTORIES) + tuple(
+        sorted(FORBIDDEN_NAMES)
+    )
+    filelist = filelist_class()
+    filelist.allfiles = _synthetic_manifest_files(root)
+    filelist.files = []
+    sink = io.StringIO()
+    with contextlib.redirect_stderr(sink):
+        for line in _manifest_lines(root):
+            try:
+                filelist.process_template_line(line)
+            except Exception:  # unknown or malformed line: the state replay still covers it
+                continue
+    return sorted(name for name in filelist.files if name.startswith(private_prefixes))
 
 
 def check_packaging_config(root: Path = ROOT) -> None:
@@ -218,19 +291,22 @@ def check_packaging_config(root: Path = ROOT) -> None:
         raise ValueError("pyproject.toml 必须设置 include-package-data = false")
 
     directories, files, reintroduced = _manifest_rules(root)
-    missing = []
+    left_over = _filelist_leftovers(root)
+    problems = []
     for name in MANIFEST_EXCLUDED_DIRECTORIES:
         if not (Path(root) / name).exists():
             continue
         if name in reintroduced:
-            missing.append(name + "/ (先排除后又被 graft/include 重新纳入)")
+            problems.append(name + "/ (先排除后又被 graft/include 重新纳入)")
         elif name not in directories:
-            missing.append(name + "/")
+            problems.append(name + "/")
     for name in sorted(FORBIDDEN_NAMES):
         if (Path(root) / name).exists() and name not in files:
-            missing.append(name)
-    if missing:
-        raise ValueError("MANIFEST.in 未完整排除私有本机文件: " + ", ".join(sorted(missing)))
+            problems.append(name)
+    if left_over:
+        problems.extend("%s (FileList 重放后仍会打入清单)" % name for name in left_over)
+    if problems:
+        raise ValueError("MANIFEST.in 未完整排除私有本机文件: " + ", ".join(sorted(set(problems))))
 
 
 def _is_wheel(path: Path) -> bool:
