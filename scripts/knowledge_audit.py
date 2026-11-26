@@ -19,11 +19,19 @@ import memory_sync
 
 
 INACTIVE_STATUSES = {"superseded", "revoked", "conflict", "ignored", "pending"}
-FIXTURE_TYPES = {"validation", "test-fixture", "test_fixture"}
+TEST_FIXTURE_TYPES = {"test-fixture", "test_fixture"}
+FIXTURE_TYPES = {"validation", *TEST_FIXTURE_TYPES}
 CONTEXT_FIELDS = ("project", "project_path", "project_key", "scope")
 EMPTY_FIELD = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*|[-*]\s*)?(适用条件|验证方式)\s*[：:]?\s*$"
 )
+
+
+def _canonical_memory_type(value: Any) -> str:
+    normalized = str(value or "").strip().casefold()
+    if normalized in TEST_FIXTURE_TYPES:
+        return "test-fixture"
+    return normalized
 
 
 def _source_lineage(
@@ -91,6 +99,10 @@ def _source_lineage(
         return "stale_source_content", True, True
     if any(str(output_metadata.get(key) or "") != str(source_metadata.get(key) or "") for key in CONTEXT_FIELDS):
         return "stale_source_scope", True, True
+    if _canonical_memory_type(output_metadata.get("memory_type")) != _canonical_memory_type(
+        source_metadata.get("memory_type")
+    ):
+        return "stale_source_memory_type", True, True
     return "current", True, True
 
 
@@ -158,12 +170,13 @@ def audit_report() -> dict[str, Any]:
             relative = path.relative_to(vault).as_posix()
             status = str(metadata.get("status") or "active")
             note_type = str(metadata.get("type") or "<missing>")
+            memory_type = str(metadata.get("memory_type") or "")
             model = str(metadata.get("model") or metadata.get("distiller_model") or "<missing>")
             scope = str(metadata.get("scope") or "<missing>")
             evidence = str(metadata.get("evidence_level") or "<missing>")
             generated = metadata.get("source") == "gemini-distiller" or metadata.get("managed_by") == "akb-distiller"
             inactive = status in INACTIVE_STATUSES
-            fixture = note_type.casefold() in FIXTURE_TYPES
+            fixture = note_type.casefold() in FIXTURE_TYPES or memory_type.casefold() in FIXTURE_TYPES
             session_evidence = note_type == "session-evidence"
             sync_managed = metadata.get("managed_by") == "akb-sync"
 
