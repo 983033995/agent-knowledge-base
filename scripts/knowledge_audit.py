@@ -32,6 +32,10 @@ _ISO_FRACTION = re.compile(r"[.,](\d+)(?=[+-]|Z$|$)", re.IGNORECASE)
 _ISO_SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
 _UNC_PATH = re.compile(r"^[/\\]{2}")
+# Embedded-path probes run on free text that carries a nested absolute path.
+_EMBEDDED_FILE_URI = re.compile(r"file://[^\s'\"<>|\\)]+", re.IGNORECASE)
+_EMBEDDED_WINDOWS_PATH = re.compile(r"(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/'\"<>|]+[\\/])*[^\s\\/'\"<>|]*")
+_EMBEDDED_POSIX_PATH = re.compile(r"(?<![\w:/%~+.-])/(?:[^\s/\\'\"<>|]+/)*[^\s/\\'\"<>|]+")
 _CONSOLIDATION_PRIORITY = {
     "project-topic": 0,
     "project-title": 1,
@@ -191,6 +195,21 @@ def _is_absolute_path_token(text: str) -> bool:
     return stripped.startswith("/") or stripped.startswith("\\")
 
 
+def _redact_embedded_paths(text: str) -> str:
+    """Replace absolute paths embedded in free text with ``path:<digest>`` tokens."""
+    redacted = text
+    for pattern in (_EMBEDDED_FILE_URI, _EMBEDDED_WINDOWS_PATH, _EMBEDDED_POSIX_PATH):
+        redacted = pattern.sub(lambda match: _path_digest(match.group(0)), redacted)
+    return redacted
+
+
+def _redact_path_token(value: str) -> str:
+    """Digest a whole absolute path, or redact absolute paths embedded in a token."""
+    if _is_absolute_path_token(value):
+        return _path_digest(value)
+    return _redact_embedded_paths(value)
+
+
 def _project_is_path(text: str) -> bool:
     if _is_absolute_path_token(text):
         return True
@@ -202,13 +221,16 @@ def _public_project(value: str) -> str:
         return ""
     if _project_is_path(value):
         return _path_digest(value)
-    return value
+    return _redact_embedded_paths(value)
 
 
 def _valid_to_text(value: Any) -> str:
     if isinstance(value, bool) or value is None:
         return ""
     text = str(value).strip()[:64]
+    redacted = _redact_embedded_paths(text)
+    if redacted != text:
+        return redacted
     if _is_absolute_path_token(text) or _project_is_path(text):
         return _path_digest(text)
     return text
@@ -270,13 +292,16 @@ def _source_token(value: str, vault: Path) -> str:
         return _path_digest(raw)
     text = raw.replace("\\", "/")
     path = Path(text).expanduser()
-    if not path.is_absolute() and not text.startswith("/"):
-        return text.casefold()
-    try:
-        relative = path.resolve().relative_to(vault.resolve())
-    except (OSError, RuntimeError, ValueError, OverflowError):
-        return _path_digest(raw)
-    return relative.as_posix().casefold()
+    if path.is_absolute() or text.startswith("/"):
+        try:
+            relative = path.resolve().relative_to(vault.resolve())
+        except (OSError, RuntimeError, ValueError, OverflowError):
+            return _path_digest(raw)
+        return relative.as_posix().casefold()
+    redacted = _redact_embedded_paths(raw)
+    if redacted != raw:
+        return redacted.casefold()
+    return text.casefold()
 
 
 def _provenance(metadata: dict[str, Any], relative: str, vault: Path) -> str:
@@ -333,8 +358,8 @@ def cross_source_groups(records: list[dict[str, Any]]) -> tuple[list[dict[str, A
             continue
         project_values = {str(item.get("project") or "") for item in members}
         shared_project = next(iter(project_values)) if len(project_values) == 1 else ""
-        safe_members = [_path_digest(item) if _is_absolute_path_token(item) else item for item in files]
-        safe_sources = [_path_digest(item) if _is_absolute_path_token(item) else item for item in sources]
+        safe_members = [_redact_path_token(item) for item in files]
+        safe_sources = [_redact_path_token(item) for item in sources]
         grouped.append({
             "match": match,
             "key_fingerprint": consolidation_fingerprint(match, key),
@@ -441,13 +466,15 @@ def audit_report() -> dict[str, Any]:
                 unreadable_notes += 1
                 continue
             relative = path.relative_to(vault).as_posix()
-            status = str(metadata.get("status") or "active")
-            note_type = str(metadata.get("type") or "<missing>")
+            status = _redact_path_token(str(metadata.get("status") or "active"))
+            note_type = _redact_path_token(str(metadata.get("type") or "<missing>"))
             norm_note_type = _canonical_memory_type(metadata.get("type"))
             norm_memory_type = _canonical_memory_type(metadata.get("memory_type"))
-            model = str(metadata.get("model") or metadata.get("distiller_model") or "<missing>")
-            scope = str(metadata.get("scope") or "<missing>")
-            evidence = str(metadata.get("evidence_level") or "<missing>")
+            model = _redact_path_token(
+                str(metadata.get("model") or metadata.get("distiller_model") or "<missing>")
+            )
+            scope = _redact_path_token(str(metadata.get("scope") or "<missing>"))
+            evidence = _redact_path_token(str(metadata.get("evidence_level") or "<missing>"))
             generated = metadata.get("source") == "gemini-distiller" or metadata.get("managed_by") == "akb-distiller"
             inactive = status in INACTIVE_STATUSES
             fixture = (

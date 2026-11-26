@@ -492,6 +492,44 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertNotIn("PathPair9182", encoded)
             self.assertNotIn("Users", " ".join(groups[0]["sources"]))
 
+    def test_embedded_absolute_paths_are_redacted_from_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            embedded_posix = "extracted from /" + "Users/alice/repo/app.py"
+            embedded_volume = "copied from /" + "Volumes/secret/vault/a.md"
+            embedded_home = "mirrored from /" + "home/alice/repo/b.md"
+            embedded_windows = "exported from C:" + "\\" + "Users\\alice\\repo\\c.py"
+            embedded_uri = "synced from file:///" + "home/alice/repo/d.md"
+            sources = (embedded_posix, embedded_volume, embedded_home, embedded_windows, embedded_uri)
+            for index, source in enumerate(sources):
+                write_note(
+                    vault,
+                    f"10-技术笔记/embedded-{index}.md",
+                    {
+                        "type": "knowledge",
+                        "status": "active",
+                        "title": "EmbeddedPathPair9182",
+                        "project": "embedded-project",
+                        "source_session": source,
+                    },
+                    f"body-{index}",
+                )
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["file_count"], 5)
+            joined = " ".join(groups[0]["sources"])
+            expected = knowledge_audit._path_digest("/" + "Users/alice/repo/app.py")
+            self.assertIn(expected, joined)
+            self.assertTrue(all("path:" in item for item in groups[0]["sources"]))
+            self.assertNotIn("alice", encoded)
+            self.assertNotIn("Users", encoded)
+            self.assertNotIn("Volumes", encoded)
+            self.assertNotIn("file://", encoded)
+            self.assertNotIn("repo/app.py", encoded)
+            self.assertNotIn("repo\\", encoded)
+
     def test_local_midnight_expires_the_previous_calendar_day(self) -> None:
         local = dt.datetime(2026, 11, 26, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         with tempfile.TemporaryDirectory() as directory:

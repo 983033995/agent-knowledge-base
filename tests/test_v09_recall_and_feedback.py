@@ -86,6 +86,24 @@ class RecallAndFeedbackTests(unittest.TestCase):
         self.assertEqual([row["path"] for row in akb.search_notes("searchneedle")], [note])
         self.assertEqual(index_target.read_text(encoding="utf-8"), "not an index")
 
+    def test_fast_recall_preflight_gates_cold_index_before_vault_walk(self) -> None:
+        self.project_note("cold-walk")
+        os.environ.pop("AKB_INDEX_NEEDS_WARMUP", None)
+        with patch.dict(os.environ, {"AKB_HOOK_FAST_RECALL": "1"}):
+            with patch.object(akb, "iter_scoped_notes", side_effect=AssertionError("walked vault")):
+                self.assertEqual(akb.search_notes("searchneedle", str(self.project)), [])
+            self.assertEqual(os.environ.get("AKB_INDEX_NEEDS_WARMUP"), "1")
+            self.assertFalse((self.root / "index.sqlite3").exists())
+
+    def test_fast_recall_with_cache_disabled_never_scans_markdown(self) -> None:
+        note = self.project_note("cache-off")
+        db_path, _fts5 = akb._sync_search_index(self.vault, [note])
+        self.assertTrue(db_path.is_file())
+        with patch.dict(os.environ, {"AKB_HOOK_FAST_RECALL": "1", "AKB_SEARCH_CACHE": "0"}):
+            with patch.object(akb, "iter_scoped_notes", side_effect=AssertionError("walked vault")):
+                with patch.object(akb, "read_note", side_effect=AssertionError("scanned markdown")):
+                    self.assertEqual(akb.search_notes("searchneedle", str(self.project)), [])
+
     def test_valid_to_parity_and_clock_boundaries(self) -> None:
         now = dt.datetime(2026, 11, 26, 4, tzinfo=dt.timezone.utc).astimezone()
 
