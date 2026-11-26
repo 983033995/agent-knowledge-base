@@ -326,13 +326,22 @@ def as_list(value: Any) -> list[str]:
     return []
 
 
+def schema_bounded_int(tool_name: str, field: str, value: Any) -> int:
+    """Apply bounded_int using the limits declared on that tool's inputSchema."""
+    spec = next(tool for tool in TOOLS if tool["name"] == tool_name)["inputSchema"]["properties"][field]
+    default = int(spec["default"])
+    minimum = int(spec["minimum"])
+    maximum = int(spec["maximum"]) if "maximum" in spec else (1 << 31) - 1
+    return bounded_int(value, default, minimum, maximum, field)
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> Any:
     if name == "memory_context":
         return build_context(
             query=str(arguments.get("query") or ""),
             project=str(arguments.get("project") or ""),
-            limit=int(arguments.get("limit") or 8),
-            max_chars=int(arguments.get("max_chars") or 12000),
+            limit=schema_bounded_int("memory_context", "limit", arguments.get("limit")),
+            max_chars=schema_bounded_int("memory_context", "max_chars", arguments.get("max_chars")),
             memory_type=str(arguments.get("memory_type") or ""),
         )
     if name == "memory_search":
@@ -364,7 +373,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             raise ValueError("memory_read 需要 path")
         return read_note_reference(
             path,
-            max_chars=int(arguments.get("max_chars") or 20000),
+            max_chars=schema_bounded_int("memory_read", "max_chars", arguments.get("max_chars")),
         )
     if name == "memory_neighbors":
         path = str(arguments.get("path") or "").strip()
@@ -453,7 +462,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             source=str(arguments.get("source") or "all"),
             kind=str(arguments.get("kind") or "memory"),
             apply=arguments.get("apply") is True,
-            limit=int(arguments.get("limit") or 0),
+            limit=schema_bounded_int("memory_sync", "limit", arguments.get("limit")),
         )
     if name == "memory_sync_status":
         from memory_sync import sync_status
