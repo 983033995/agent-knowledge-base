@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,17 @@ class RecallAndFeedbackTests(unittest.TestCase):
         path = self.note("known", title="A distinctive alias")
         with patch.object(search_index, "lookup_reference_candidates", side_effect=ValueError("bad index")):
             self.assertEqual(akb.resolve_note_reference("A distinctive alias"), path)
+
+    def test_fast_recall_skips_markdown_for_unavailable_index(self) -> None:
+        note = self.project_note("unavailable")
+        index_target = self.root / "unreadable.txt"
+        index_target.write_text("not an index", encoding="utf-8")
+        akb.search_index_path().symlink_to(index_target)
+        with patch.dict(os.environ, {"AKB_HOOK_FAST_RECALL": "1"}):
+            with patch.object(akb, "read_note", side_effect=AssertionError("unexpected scan")):
+                self.assertEqual(lifecycle.recall(str(self.project)), "")
+        self.assertEqual([row["path"] for row in akb.search_notes("searchneedle")], [note])
+        self.assertEqual(index_target.read_text(encoding="utf-8"), "not an index")
 
     def test_valid_to_parity_and_clock_boundaries(self) -> None:
         now = dt.datetime(2026, 11, 26, 4, tzinfo=dt.timezone.utc).astimezone()
@@ -225,3 +237,40 @@ class RecallAndFeedbackTests(unittest.TestCase):
         self.assertEqual(json.loads(feedback["content"][0]["text"])["vote"], "helpful")
         with self.assertRaises(ValueError):
             mcp_server.call_tool("memory_feedback", {"path": "tool-target", "vote": "unknown"})
+
+    def test_unreadable_feedback_keeps_search_and_recall_available(self) -> None:
+        path = self.project_note("feedback-fallback")
+        baseline, = akb.search_notes("searchneedle")
+        for target, attribute, error in (
+            (akb, "_feedback_store", RuntimeError("invalid distiller settings")),
+            (StateStore, "get_feedback_map", sqlite3.OperationalError("database is locked")),
+            (StateStore, "get_feedback_map", sqlite3.DatabaseError("file is not a database")),
+        ):
+            for cached in ("1", "0"):
+                with self.subTest(error=error, cached=cached), patch.dict(os.environ, {"AKB_SEARCH_CACHE": cached}):
+                    with patch.object(target, attribute, side_effect=error):
+                        row, = akb.search_notes("searchneedle")
+                        self.assertEqual((row["path"], row["score"]), (path, baseline["score"]))
+                        self.assertNotIn("feedback_warning", row)
+                        self.assertIn("### feedback-fallback", lifecycle.recall(str(self.project)))
+
+    def test_flat_index_candidates_accept_feedback_scores(self) -> None:
+        manual = self.project_note("rankable")
+        extracted = self.project_note("hideable", evidence_level="model-extracted")
+        db_path, fts5 = akb._sync_search_index(self.vault, [manual, extracted])
+        kwargs = {
+            "parsed_query": search_index.parse_query("searchneedle"),
+            "prefixes": tuple(directory + "/" for directory in (
+                akb.patterns_directory(), akb.knowledge_directory(),
+                akb.decisions_directory(), akb.session_directory(),
+            )),
+            "vault": self.vault,
+        }
+        baseline = {row["relative"]: row["score"] for row in search_index.query_candidates(db_path, fts5, **kwargs)}
+        manual_relative = manual.relative_to(self.vault).as_posix()
+        extracted_relative = extracted.relative_to(self.vault).as_posix()
+        self.assertEqual(set(baseline), {manual_relative, extracted_relative})
+        row, = search_index.query_candidates(
+            db_path, fts5, feedback_scores={manual_relative: 3, extracted_relative: -5}, **kwargs,
+        )
+        self.assertEqual((row["relative"], row["score"]), (manual_relative, baseline[manual_relative] + 3))

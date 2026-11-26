@@ -1455,6 +1455,7 @@ def query_candidates(
     max_batches: int = MAX_CANDIDATE_BATCHES,
     page_size: int = 8,
     vault: Path | None = None,
+    feedback_scores: dict[str, int] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Rank lightweight rows, loading excerpts and full metadata only in result pages."""
     with closing(query_candidate_batches(
@@ -1464,6 +1465,7 @@ def query_candidates(
         memory_type=memory_type, include_inactive=include_inactive,
         include_sessions=include_sessions, candidate_limit=candidate_limit,
         max_batches=max_batches, page_size=page_size, vault=vault,
+        feedback_scores=feedback_scores,
     )) as batches:
         for batch in batches:
             yield from batch

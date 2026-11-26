@@ -13,6 +13,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -934,6 +935,14 @@ def _feedback_store() -> StateStore:
     return queue_store(load_settings())
 
 
+def _read_feedback(vault: Path) -> dict[str, dict[str, Any]]:
+    try:
+        return _feedback_store().get_feedback_map(vault)
+    except (RuntimeError, sqlite3.Error, OSError, ValueError) as exc:
+        logging.getLogger(__name__).debug("检索暂不使用反馈：%s", type(exc).__name__)
+        return {}
+
+
 def search_notes(
     query: str = "",
     project: str = "",
@@ -973,10 +982,11 @@ def search_notes(
     has_query = bool(parsed_query["raw"])
     supplement = include_user_overview and bool(project_lower) and not has_query and not include_inactive
     now = dt.datetime.now().astimezone()
-    feedback = _feedback_store().get_feedback_map(vault)
+    feedback = _read_feedback(vault)
     feedback_scores = {
-        relative: search_index.FEEDBACK_SCORES[entry["vote"]]
-        for relative, entry in feedback.items() if entry.get("vote") in search_index.FEEDBACK_SCORES
+        relative: search_index.FEEDBACK_SCORES[vote]
+        for relative, entry in feedback.items()
+        if isinstance(vote := entry.get("vote"), str) and vote in search_index.FEEDBACK_SCORES
     }
     filters = dict(
         project_lower=project_lower, resolved_project_path=resolved_project_path,
@@ -999,7 +1009,7 @@ def search_notes(
 
             results = indexed_rows()
             return results + indexed_rows(user_overview_only=True) if supplement else results
-        except search_index.SearchIndexUnavailableError:
+        except (search_index.SearchIndexUnavailableError, search_index.IndexUnavailable):
             if os.environ.get("AKB_HOOK_FAST_RECALL") == "1":
                 return []
         except (sqlite3.Error, OSError, ValueError):
