@@ -84,12 +84,13 @@ class ValidToAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             vault = root / "vault"
-            now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-            today = now.date().isoformat()
-            yesterday = (now.date() - dt.timedelta(days=1)).isoformat()
-            tomorrow = (now.date() + dt.timedelta(days=1)).isoformat()
-            past_hour = (now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            future_hour = (now + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            local_now = dt.datetime.now().astimezone().replace(microsecond=0)
+            utc_now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            today = local_now.date().isoformat()
+            yesterday = (local_now.date() - dt.timedelta(days=1)).isoformat()
+            tomorrow = (local_now.date() + dt.timedelta(days=1)).isoformat()
+            past_hour = (utc_now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            future_hour = (utc_now + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
             notes = {
                 "10-技术笔记/expired-date.md": {"valid_to": yesterday, "title": "date-past"},
                 "10-技术笔记/expired-zulu.md": {"valid_to": past_hour, "title": "zulu-past"},
@@ -136,9 +137,10 @@ class ValidToAuditTests(unittest.TestCase):
             self.assertTrue(result["read_only"])
             self.assertEqual(result["cloud_requests"], 0)
             observed = dt.datetime.fromisoformat(result["observed_at"])
-            today_expired = observed.date() > now.date()
+            self.assertEqual(observed.utcoffset(), dt.timedelta(0))
+            rolled = dt.datetime.now().astimezone().date() > local_now.date()
             extra = knowledge_audit.EXPIRED_SAMPLE_LIMIT + 3
-            expected_count = 3 + extra + (1 if today_expired else 0)
+            expected_count = 3 + extra + (1 if rolled else 0)
             expired = result["expired_by_valid_to"]
             self.assertEqual(expired["count"], expected_count)
             self.assertEqual(len(expired["sample"]), knowledge_audit.EXPIRED_SAMPLE_LIMIT)
@@ -378,6 +380,14 @@ class ValidToParserTests(unittest.TestCase):
         self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:08+0800", now))
         self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:09+0800", now))
         self.assertFalse(knowledge_audit.valid_to_is_expired("9999-12-31T20:00:00-05:00", now))
+        local = dt.datetime(2026, 11, 26, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        utc = local.astimezone(dt.timezone.utc)
+        self.assertEqual(utc.date().isoformat(), "2026-11-25")
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2026-11-25", utc))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2026-11-25", local))
+        clock = knowledge_audit._expiry_now()
+        self.assertIsNotNone(clock.tzinfo)
+        self.assertEqual(clock.utcoffset(), dt.datetime.now().astimezone().utcoffset())
 
     def test_checker_errors_degrade_and_present_checker_is_authoritative(self) -> None:
         now = dt.datetime(2024, 5, 6, 7, 8, 9, tzinfo=dt.timezone.utc)
@@ -482,6 +492,67 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertNotIn("PathPair9182", encoded)
             self.assertNotIn("Users", " ".join(groups[0]["sources"]))
 
+    def test_local_midnight_expires_the_previous_calendar_day(self) -> None:
+        local = dt.datetime(2026, 11, 26, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            write_note(
+                vault,
+                "10-技术笔记/previous-day.md",
+                {"type": "knowledge", "status": "active", "title": "PreviousDay9182", "valid_to": "2026-11-25"},
+                "past",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/local-today.md",
+                {"type": "knowledge", "status": "active", "title": "LocalToday9182", "valid_to": "2026-11-26"},
+                "today",
+            )
+            with patch.object(knowledge_audit, "_expiry_now", return_value=local):
+                result = audit_vault(vault)
+            observed = dt.datetime.fromisoformat(result["observed_at"])
+            self.assertEqual(observed.utcoffset(), dt.timedelta(0))
+            sample = [item["path"] for item in result["expired_by_valid_to"]["sample"]]
+            self.assertEqual(sample, ["10-技术笔记/previous-day.md"])
+            self.assertEqual(result["effective"]["eligible_for_default_retrieval"], 1)
+
+    def test_file_uri_sources_are_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            uri = "file:///Volumes/secret-vault/demo/note.md"
+            write_note(
+                vault,
+                "10-技术笔记/uri-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "FileUriPair9182",
+                    "project": "uriproject",
+                    "source_session": uri,
+                },
+                "a",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/uri-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "FileUriPair9182",
+                    "project": "uriproject",
+                    "source_session": "sessions/plain.md",
+                },
+                "b",
+            )
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertIn("session:" + knowledge_audit._path_digest(uri), groups[0]["sources"])
+            self.assertNotIn("file://", encoded)
+            self.assertNotIn("/Volumes/secret-vault/demo/note.md", encoded)
+            self.assertNotIn(str(vault), encoded)
+
 
 class BenchmarkGateTests(unittest.TestCase):
     def test_capability_gate_does_not_consult_query_results(self) -> None:
@@ -507,6 +578,25 @@ class BenchmarkGateTests(unittest.TestCase):
         self.assertTrue(retrieval_benchmark._excerpt_within_fill_budget("9" * 899 + "…"))
         self.assertFalse(retrieval_benchmark._excerpt_within_fill_budget("9" * 901))
         self.assertFalse(retrieval_benchmark._excerpt_within_fill_budget("9" * 900 + "…"))
+        filename = "qqw91828001.md"
+        body = "9" * 900
+        wrapped = (
+            "<akb-recalled-context>\n### overview\n来源：10-技术笔记/"
+            + filename + "\n" + body + "\n</akb-recalled-context>"
+        )
+        inner = retrieval_benchmark._strip_recall_wrapper(wrapped)
+        index = retrieval_benchmark._filename_index(inner, filename)
+        excerpt = retrieval_benchmark._excerpt_after_filename(inner, filename, index)
+        self.assertEqual(excerpt, body)
+        self.assertEqual(len(excerpt), 900)
+        self.assertNotIn("akb-recalled-context", excerpt)
+        longer = wrapped.replace(body, "9" * 901, 1)
+        longer_inner = retrieval_benchmark._strip_recall_wrapper(longer)
+        longer_excerpt = retrieval_benchmark._excerpt_after_filename(
+            longer_inner, filename, retrieval_benchmark._filename_index(longer_inner, filename),
+        )
+        self.assertEqual(len(longer_excerpt), 901)
+        self.assertFalse(retrieval_benchmark._excerpt_within_fill_budget(longer_excerpt))
 
         project = Path("/tmp/fill-project.md")
         overview = Path("/tmp/fill-overview.md")
@@ -533,6 +623,17 @@ class BenchmarkGateTests(unittest.TestCase):
         )
         self.assertFalse(retrieval_benchmark._case_passed(
             expired, None, ["expired-valid-to"], [{"path": project}], {"expired-valid-to": project}, strict,
+        ))
+        self.assertTrue(retrieval_benchmark._case_passed(
+            expired, None, ["other-note"], [{"path": overview}], {"other-note": overview}, strict,
+        ))
+        self.assertTrue(retrieval_benchmark._case_passed(
+            {"expected": "expired-valid-to", "include_inactive": True},
+            "expired-valid-to",
+            ["other-note", "expired-valid-to"],
+            [{"path": overview}, {"path": project}],
+            {"other-note": overview, "expired-valid-to": project},
+            strict,
         ))
         self.assertFalse(retrieval_benchmark._case_passed(
             {"mode": "overview_fill"},

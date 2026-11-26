@@ -154,13 +154,20 @@ def _valid_to_is_expired_local(value: Any, now: dt.datetime) -> bool:
         return False
 
 
+def _expiry_now() -> dt.datetime:
+    """Local clock used by recall for date-only ``valid_to`` boundaries."""
+    return dt.datetime.now().astimezone()
+
+
 def valid_to_is_expired(value: Any, now: dt.datetime) -> bool:
     """Return whether ``valid_to`` is strictly past.
 
-    Date-only values stay valid through the end of that calendar day. Datetimes
-    compare as instants. When the recall index exposes ``note_is_expired``, that
-    implementation is authoritative; otherwise the local parser accepts Python
-    3.9 forms such as ``.1Z`` and ``+0800`` and swallows overflow.
+    Date-only values stay valid through the end of ``now``'s calendar day, so
+    callers pass the same local ``datetime.now().astimezone()`` clock recall
+    uses. Datetimes compare as instants. When the recall index exposes
+    ``note_is_expired``, that implementation is authoritative; otherwise the
+    local parser accepts Python 3.9 forms such as ``.1Z`` and ``+0800`` and
+    swallows overflow.
     """
     checker = getattr(getattr(akb, "search_index", None), "note_is_expired", None)
     if callable(checker):
@@ -257,6 +264,8 @@ def _topic_labels(metadata: dict[str, Any]) -> list[str]:
 
 def _source_token(value: str, vault: Path) -> str:
     raw = value.strip()
+    if raw.lower().startswith("file:"):
+        return _path_digest(raw)
     if _WINDOWS_DRIVE.match(raw) or _UNC_PATH.match(raw):
         return _path_digest(raw)
     text = raw.replace("\\", "/")
@@ -377,6 +386,7 @@ def _note_kind(relative: str, metadata: dict[str, Any], knowledge_prefix: str, p
 def audit_report() -> dict[str, Any]:
     """Scan current search-scope Markdown once; never create or alter local state."""
     observed = dt.datetime.now(dt.timezone.utc)
+    expiry_now = _expiry_now()
     try:
         vault = akb.vault_path()
         if not vault.is_dir():
@@ -487,7 +497,7 @@ def audit_report() -> dict[str, Any]:
 
             note_expired = (
                 status not in STOPPED_STATUSES
-                and valid_to_is_expired(metadata.get("valid_to"), observed)
+                and valid_to_is_expired(metadata.get("valid_to"), expiry_now)
             )
             default_visible = (
                 not inactive

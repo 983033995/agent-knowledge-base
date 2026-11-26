@@ -475,15 +475,32 @@ def _filename_index(text: str, filename: str) -> int:
     return match.start() if match else -1
 
 
+_RECALL_OPEN = "<akb-recalled-context>"
+_RECALL_CLOSE = "</akb-recalled-context>"
+
+
+def _strip_recall_wrapper(text: str) -> str:
+    """Drop the recall envelope so its closing tag is not part of an excerpt."""
+    start = text.find(_RECALL_OPEN)
+    end = text.rfind(_RECALL_CLOSE)
+    if start >= 0 and end > start:
+        return text[start + len(_RECALL_OPEN):end]
+    return text.replace(_RECALL_CLOSE, "")
+
+
 def _excerpt_after_filename(text: str, filename: str, index: int) -> str:
     rest = text[index + len(filename):]
-    return rest.split("\n### ", 1)[0].strip()
+    excerpt = rest.split("\n### ", 1)[0]
+    closing = excerpt.find(_RECALL_CLOSE)
+    if closing >= 0:
+        excerpt = excerpt[:closing]
+    return excerpt.strip()
 
 
 def _recall_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
     import lifecycle
 
-    text = lifecycle.recall(str(case.get("project") or ""), query=str(case.get("query") or ""))
+    text = _strip_recall_wrapper(lifecycle.recall(str(case.get("project") or ""), query=str(case.get("query") or "")))
     found = []
     for key, path in paths.items():
         index = _filename_index(text, path.name)
@@ -571,6 +588,11 @@ def _case_passed(
         if not capabilities.get("strict_recall"):
             return len(keepers) >= 2
         return keepers == ["session-keep"] and "session-other" in result_ids
+    if case.get("capability") == "valid_to_filter" and expected is None:
+        forbidden = case.get("unfiltered_expected")
+        if forbidden:
+            return forbidden not in result_ids
+        return not result_ids
     if expected is not None:
         return expected in result_ids
     return not result_ids
@@ -604,8 +626,14 @@ def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str
             if cjk_patch is not None:
                 cjk_patch.stop()
 
-    answerable = [item for item in outcomes if item["expected"] is not None]
-    no_answer = [item for item in outcomes if item["expected"] is None]
+    answerable = [
+        item for item in outcomes
+        if item["expected"] is not None and item["kind"] != "expired_valid_to"
+    ]
+    no_answer = [
+        item for item in outcomes
+        if item["expected"] is None and item["kind"] != "expired_valid_to"
+    ]
     reciprocal_ranks = [1 / item["rank"] if item["rank"] else 0.0 for item in answerable]
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in outcomes:
