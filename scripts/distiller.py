@@ -13,6 +13,7 @@ import fcntl
 import threading
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -587,19 +588,19 @@ def is_transient_error(exc: BaseException) -> bool:
 def _lock_pid(lock_path: Path) -> int | None:
     try:
         raw = lock_path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     if not raw:
         return None
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError:
+    except ValueError:
         return None
     if not isinstance(payload, dict):
         return None
     try:
         pid = int(payload.get("pid"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return pid if pid > 0 else None
 
@@ -634,13 +635,27 @@ def acquire_worker_lock(lock_path: Path) -> bool:
             if not reclaim:
                 return False
             existing_pid = _lock_pid(lock_path)
-            if existing_pid is None or _pid_alive(existing_pid):
-                return False
             try:
+                if existing_pid is None:
+                    # The creator may still be writing the PID after O_EXCL.
+                    if time.time() - lock_path.stat().st_mtime <= 60:
+                        return False
+                elif _pid_alive(existing_pid):
+                    return False
                 lock_path.unlink()
+            except FileNotFoundError:
+                continue
             except OSError:
                 return False
     return False
+
+
+def _release_worker_lock(lock_path: Path) -> None:
+    if _lock_pid(lock_path) == os.getpid():
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
 
 
 def _open_worker_output(state_dir: Path):
@@ -913,7 +928,7 @@ def _token_from_auth_command(command: str) -> str:
             text=True,
             timeout=20,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise DistillerError(f"读取 CLIProxyAPI 鉴权失败：{exc}") from exc
     if completed.returncode != 0:
         raise DistillerError("CLIProxyAPI 鉴权辅助脚本返回失败")
@@ -949,13 +964,7 @@ def auth_token(settings: dict[str, Any]) -> str:
 
     command = str(settings.get("auth_command") or "").strip()
     if command:
-        try:
-            return _token_from_auth_command(command)
-        except DistillerError:
-            fallback = _api_key_from_cliproxy_config()
-            if fallback:
-                return fallback
-            raise
+        return _token_from_auth_command(command)
 
     token = _api_key_from_cliproxy_config()
     if token:
@@ -2029,13 +2038,24 @@ def worker() -> int:
         if not acquire_worker_lock(lock_path):
             return 0
 
+    owns_lock = True
     try:
         _migrate_queue(settings)
         while True:
             with queue_store(settings).read() as tx:
                 entries = tx.list_jobs(queue_namespace(settings), "queue") if tx else []
             if not entries:
-                return 0
+                # An enqueue may have committed while its worker still saw our lock.
+                _release_worker_lock(lock_path)
+                owns_lock = False
+                with queue_store(settings).read() as tx:
+                    if not tx or not tx.list_jobs(queue_namespace(settings), "queue"):
+                        return 0
+                with queue_migration_guard(settings):
+                    owns_lock = acquire_worker_lock(lock_path)
+                if not owns_lock:
+                    return 0
+                continue
             current = time.time()
             ready = []
             next_time = None
@@ -2053,10 +2073,8 @@ def worker() -> int:
                 continue
             time.sleep(max(0.1, min(5.0, (next_time or current) - current)))
     finally:
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+        if owns_lock:
+            _release_worker_lock(lock_path)
 
 
 def _entry_error_sample(value: dict[str, Any]) -> str | None:
@@ -2118,6 +2136,14 @@ def collect_status() -> dict[str, Any]:
     _, _, worker_lock_path = queue_paths(settings)
     store = queue_store(settings)
     queue_entries, failed_entries, backend = _read_queue_state(settings)
+    try:
+        auth_alert_window_hours = float(os.environ.get("AKB_AUTH_ALERT_WINDOW_HOURS", "24"))
+    except ValueError:
+        auth_alert_window_hours = 24.0
+    if not math.isfinite(auth_alert_window_hours) or auth_alert_window_hours <= 0:
+        auth_alert_window_hours = 24.0
+    observed = datetime.now(timezone.utc)
+    recent_auth_failures = 0
     failed_by_error: dict[str, int] = {}
     failed_times: list[datetime] = []
     unknown_failed_at = 0
@@ -2129,6 +2155,10 @@ def collect_status() -> dict[str, Any]:
             unknown_failed_at += 1
         else:
             failed_times.append(failed_at)
+            if category in {"HTTP401", "HTTP403"}:
+                age_hours = (observed - failed_at).total_seconds() / 3600
+                if 0 <= age_hours <= auth_alert_window_hours:
+                    recent_auth_failures += 1
     next_not_before: float | None = None
     last_errors: list[str] = []
     failed_inputs: set[tuple[str, ...]] = set()
@@ -2179,6 +2209,8 @@ def collect_status() -> dict[str, Any]:
         "legacy_failed_entries": legacy_failed_entries,
         "duplicate_failed_entries": duplicate_failed_entries,
         "failed_by_error": dict(sorted(failed_by_error.items())),
+        "recent_auth_failures": recent_auth_failures,
+        "auth_alert_window_hours": auth_alert_window_hours,
         "oldest_failed_at": min(failed_times).isoformat() if failed_times else None,
         "latest_failed_at": max(failed_times).isoformat() if failed_times else None,
         "unknown_failed_at": unknown_failed_at,
