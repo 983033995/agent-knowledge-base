@@ -1,0 +1,370 @@
+"""Isolated checks for v0.9 audit metrics and retrieval-benchmark cases."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import akb
+import knowledge_audit
+import retrieval_benchmark
+
+
+def write_note(vault: Path, relative: str, metadata: dict, body: str) -> Path:
+    path = vault / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frontmatter = "\n".join(
+        f"{key}: {json.dumps(value, ensure_ascii=False)}"
+        for key, value in metadata.items()
+    )
+    path.write_text(f"---\n{frontmatter}\n---\n{body}\n", encoding="utf-8")
+    return path
+
+
+def snapshot(root: Path) -> dict:
+    data = {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            data[path.relative_to(root).as_posix()] = path.read_bytes()
+    return data
+
+
+def audit_vault(vault: Path) -> dict:
+    root = vault.parent
+    env = {
+        "AKB_VAULT": str(vault),
+        "AKB_CONFIG": str(ROOT / "config.example.json"),
+        "AKB_DISTILLER_AUTOSTART": "0",
+        "AKB_SEARCH_INDEX": str(root / "search-index.sqlite3"),
+        "AKB_STATE_DB": str(root / "state.sqlite3"),
+    }
+    with patch.dict(os.environ, env), patch.object(akb, "_CONFIG_CACHE", None), patch.object(
+        akb, "_CONFIG_CACHE_KEY", None
+    ), patch.object(akb, "_CONFIG_CACHE_REGISTRY_PATH", None), patch.object(
+        akb, "_SEARCH_INDEX_MEM", None
+    ), patch.object(akb, "_SEARCH_INDEX_MEM_KEY", None):
+        before = snapshot(root)
+        result = knowledge_audit.audit_report()
+        after = snapshot(root)
+    if before != after:
+        raise AssertionError("knowledge audit wrote vault, index, or state files")
+    return result
+
+
+class ValidToAuditTests(unittest.TestCase):
+    def test_valid_to_expiry_is_strict_for_dates_and_instants(self) -> None:
+        now = dt.datetime(2024, 5, 6, 7, 8, 9, tzinfo=dt.timezone.utc)
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06", now))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-05", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("  2024-05-06  ", now))
+        end = dt.datetime(2024, 5, 6, 23, 59, 59, tzinfo=dt.timezone.utc)
+        nxt = dt.datetime(2024, 5, 7, 0, 0, tzinfo=dt.timezone.utc)
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06", end))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06", nxt))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T07:08:09Z", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T07:08:09+00:00", now))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06T07:08:08Z", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:09+08:00", now))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06T15:08:08+08:00", now))
+        self.assertFalse(knowledge_audit.valid_to_is_expired("2024-05-06 08:00:00", now))
+        self.assertTrue(knowledge_audit.valid_to_is_expired("2024-05-06 07:00:00", now))
+        for value in ("", "soon", "2024-13-01", None, False, True):
+            self.assertFalse(knowledge_audit.valid_to_is_expired(value, now))
+
+    def test_expired_sample_skips_stopped_notes_and_stays_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vault = root / "vault"
+            now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            today = now.date().isoformat()
+            yesterday = (now.date() - dt.timedelta(days=1)).isoformat()
+            tomorrow = (now.date() + dt.timedelta(days=1)).isoformat()
+            past_hour = (now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            future_hour = (now + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            notes = {
+                "10-技术笔记/expired-date.md": {"valid_to": yesterday, "title": "date-past"},
+                "10-技术笔记/expired-zulu.md": {"valid_to": past_hour, "title": "zulu-past"},
+                "10-技术笔记/expired-offset.md": {"valid_to": "1999-05-06T07:08:09+00:00", "title": "offset-past"},
+                "10-技术笔记/valid-today.md": {"valid_to": today, "title": "date-today"},
+                "10-技术笔记/valid-tomorrow.md": {"valid_to": tomorrow, "title": "date-next"},
+                "10-技术笔记/valid-future.md": {"valid_to": future_hour, "title": "instant-next"},
+                "10-技术笔记/valid-bad.md": {"valid_to": "not-a-date", "title": "bad-date"},
+                "10-技术笔记/stopped-superseded.md": {
+                    "valid_to": yesterday, "title": "superseded-note", "status": "superseded",
+                },
+                "10-技术笔记/stopped-archived.md": {
+                    "valid_to": yesterday, "title": "archived-note", "status": "archived",
+                },
+                "10-技术笔记/stopped-inactive.md": {
+                    "valid_to": yesterday, "title": "inactive-note", "status": "inactive",
+                },
+            }
+            for relative, metadata in notes.items():
+                payload = {"type": "knowledge", "status": metadata.pop("status", "active")}
+                payload.update(metadata)
+                write_note(vault, relative, payload, "body")
+            write_note(
+                vault,
+                "99-归档/hidden-expired.md",
+                {"type": "knowledge", "status": "active", "title": "archived-dir", "valid_to": "1990-01-01"},
+                "outside search scope",
+            )
+            for index in range(knowledge_audit.EXPIRED_SAMPLE_LIMIT + 3):
+                write_note(
+                    vault,
+                    f"10-技术笔记/extra-expired-{index:02d}.md",
+                    {
+                        "type": "knowledge",
+                        "status": "active",
+                        "title": f"extra-{index:02d}",
+                        "valid_to": "1991-01-01",
+                    },
+                    "extra",
+                )
+
+            result = audit_vault(vault)
+            self.assertEqual(result["status"], "ok")
+            self.assertTrue(result["read_only"])
+            self.assertEqual(result["cloud_requests"], 0)
+            observed = dt.datetime.fromisoformat(result["observed_at"])
+            today_expired = observed.date() > now.date()
+            extra = knowledge_audit.EXPIRED_SAMPLE_LIMIT + 3
+            expected_count = 3 + extra + (1 if today_expired else 0)
+            expired = result["expired_by_valid_to"]
+            self.assertEqual(expired["count"], expected_count)
+            self.assertEqual(len(expired["sample"]), knowledge_audit.EXPIRED_SAMPLE_LIMIT)
+            sample_paths = [item["path"] for item in expired["sample"]]
+            self.assertEqual(sample_paths, sorted(sample_paths))
+            self.assertNotIn("99-归档/hidden-expired.md", sample_paths)
+            self.assertNotIn("10-技术笔记/stopped-superseded.md", sample_paths)
+            self.assertNotIn("10-技术笔记/stopped-archived.md", sample_paths)
+            self.assertNotIn("10-技术笔记/stopped-inactive.md", sample_paths)
+            self.assertNotIn("10-技术笔记/valid-future.md", sample_paths)
+            self.assertNotIn("10-技术笔记/valid-bad.md", sample_paths)
+            self.assertNotIn(str(vault), json.dumps(result, ensure_ascii=False))
+            self.assertFalse((root / "state.sqlite3").exists())
+            self.assertFalse((root / "search-index.sqlite3").exists())
+
+
+class ConsolidationAuditTests(unittest.TestCase):
+    def test_cross_source_groups_are_deterministic_and_do_not_modify_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vault = root / "vault"
+            source = write_note(
+                vault,
+                "00-Inbox/_agent-sessions/origin.md",
+                {"type": "session-evidence", "title": "origin-session"},
+                "source body",
+            )
+            secret_title = "ZZSecretTitle9182"
+            write_note(
+                vault,
+                "10-技术笔记/pair-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": secret_title,
+                    "project": "AuditProject",
+                    "source_session": str(source.resolve()),
+                },
+                "one",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/pair-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": secret_title,
+                    "project": "AuditProject",
+                },
+                "two",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/cross-a.md",
+                {"type": "knowledge", "status": "active", "title": "CrossProjectTitle9182", "project": "left"},
+                "left",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/cross-b.md",
+                {"type": "knowledge", "status": "active", "title": "CrossProjectTitle9182", "project": "right"},
+                "right",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/topic-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "TopicLeft9182",
+                    "project": "topicproj",
+                    "topic": "Index Refresh 9182",
+                    "source": "writer-a",
+                },
+                "topic",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/topic-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "TopicRight9182",
+                    "project": "topicproj",
+                    "topics": ["Index Refresh 9182"],
+                    "source_session": "sessions/other.md",
+                },
+                "topic",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/same-a.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "SameSessionTitle9182",
+                    "project": "sameproj",
+                    "source_session": "sessions/same.md",
+                },
+                "same",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/same-b.md",
+                {
+                    "type": "knowledge",
+                    "status": "active",
+                    "title": "SameSessionTitle9182",
+                    "project": "sameproj",
+                    "source_session": "sessions/same.md",
+                },
+                "same",
+            )
+            write_note(
+                vault,
+                "10-技术笔记/archived-copy.md",
+                {
+                    "type": "knowledge",
+                    "status": "archived",
+                    "title": secret_title,
+                    "project": "AuditProject",
+                },
+                "stopped",
+            )
+
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn(secret_title.casefold(), encoded)
+            self.assertNotIn("CrossProjectTitle9182", encoded)
+            self.assertNotIn(str(source.resolve()), encoded)
+            self.assertNotIn(str(vault.resolve()), encoded)
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(result["consolidation_candidates"]["group_count"], 3)
+            self.assertEqual([group["match"] for group in groups], ["project-topic", "project-title", "title"])
+
+            secret_key = "auditproject\n" + knowledge_audit.normalize_consolidation_label(secret_title)
+            secret_fp = knowledge_audit.consolidation_fingerprint("project-title", secret_key)
+            title_fp = knowledge_audit.consolidation_fingerprint(
+                "title", knowledge_audit.normalize_consolidation_label("CrossProjectTitle9182"),
+            )
+            topic_key = "topicproj\n" + knowledge_audit.normalize_consolidation_label("Index Refresh 9182")
+            topic_fp = knowledge_audit.consolidation_fingerprint("project-topic", topic_key)
+            same_fp = knowledge_audit.consolidation_fingerprint(
+                "project-title",
+                "sameproj\n" + knowledge_audit.normalize_consolidation_label("SameSessionTitle9182"),
+            )
+            by_fp = {group["key_fingerprint"]: group for group in groups}
+            self.assertEqual(set(by_fp), {secret_fp, title_fp, topic_fp})
+            self.assertNotIn(same_fp, by_fp)
+            secret = by_fp[secret_fp]
+            self.assertEqual(secret["members"], ["10-技术笔记/pair-a.md", "10-技术笔记/pair-b.md"])
+            self.assertEqual(secret["project"], "auditproject")
+            self.assertEqual(secret["file_count"], 2)
+            self.assertGreaterEqual(secret["source_count"], 2)
+            self.assertIn("session:00-inbox/_agent-sessions/origin.md", secret["sources"])
+            self.assertEqual(by_fp[title_fp]["project"], "")
+            self.assertEqual(by_fp[topic_fp]["match"], "project-topic")
+
+    def test_consolidation_report_truncates_to_top_groups(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            fingerprints = []
+            total = knowledge_audit.CONSOLIDATION_GROUP_LIMIT + 1
+            for index in range(total):
+                title = f"trunc group {index:02d}"
+                fingerprints.append(knowledge_audit.consolidation_fingerprint(
+                    "project-title",
+                    "trunc\n" + knowledge_audit.normalize_consolidation_label(title),
+                ))
+                write_note(
+                    vault,
+                    f"10-技术笔记/g{index:02d}-a.md",
+                    {"type": "knowledge", "status": "active", "title": title, "project": "trunc"},
+                    "a",
+                )
+                write_note(
+                    vault,
+                    f"10-技术笔记/g{index:02d}-b.md",
+                    {
+                        "type": "knowledge",
+                        "status": "active",
+                        "title": title,
+                        "project": "trunc",
+                        "source_session": f"sessions/g{index:02d}.md",
+                    },
+                    "b",
+                )
+            result = audit_vault(vault)
+            report = result["consolidation_candidates"]
+            returned = [group["key_fingerprint"] for group in report["cross_source_groups"]]
+            self.assertEqual(report["group_count"], total)
+            self.assertEqual(returned, sorted(fingerprints)[: knowledge_audit.CONSOLIDATION_GROUP_LIMIT])
+            encoded = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn("trunc group", encoded)
+
+
+class RetrievalBenchmarkV09Tests(unittest.TestCase):
+    def test_benchmark_cases_cover_continuation_and_expiry(self) -> None:
+        cases = retrieval_benchmark.benchmark_cases()
+        self.assertGreaterEqual(len(cases), 100)
+        self.assertLessEqual(len(cases), 200)
+        kinds = [case["kind"] for case in cases]
+        self.assertGreaterEqual(kinds.count("expired_valid_to"), 3)
+        self.assertGreaterEqual(kinds.count("candidate_continuation"), 3)
+        modes = {case.get("mode") for case in cases}
+        self.assertIn("project_not_displaced", modes)
+        self.assertIn("overview_fill", modes)
+        self.assertIn("source_session", modes)
+        expired = [case for case in cases if case["kind"] == "expired_valid_to"]
+        self.assertTrue(any(case.get("capability") == "valid_to_filter" for case in expired))
+        self.assertTrue(any(case.get("include_inactive") for case in expired))
+
+    def test_holdout_special_cases_pass_and_report_capability_gates(self) -> None:
+        result = retrieval_benchmark.run_benchmark("holdout")
+        for kind in ("candidate_continuation", "expired_valid_to"):
+            self.assertIn(kind, result["special_cases"])
+            self.assertGreaterEqual(result["special_cases"][kind]["count"], 3)
+            self.assertEqual(result["special_cases"][kind]["pass_rate"], 1)
+        gates = result["capability_gates"]
+        self.assertEqual(
+            set(gates),
+            {"valid_to_filter", "user_overview_fill", "source_session_dedupe"},
+        )
+        self.assertTrue(all(isinstance(value, bool) for value in gates.values()))
+        self.assertTrue(all(item["pass_rate"] == 1 for item in result["special_cases"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
