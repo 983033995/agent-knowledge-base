@@ -47,12 +47,20 @@ FORBIDDEN_SUFFIXES = (
 )
 
 # Absolute local paths that must never be baked into a published artifact.
+# Byte patterns keep the scan independent of decoding and streaming chunk size.
+# The Windows form needs a common drive letter plus a nested component, so
+# source escapes such as "s:\s*$" or "r:\nCorrection\" are not flagged.
 PRIVATE_PATH_PATTERNS = (
-    re.compile(r"/Users/[A-Za-z0-9._-]+"),
-    re.compile(r"/Volumes/[A-Za-z0-9._-]+"),
-    re.compile(r"/home/[A-Za-z0-9._-]+"),
-    re.compile(r"[A-Za-z]:\\\\+Users\\\\+[A-Za-z0-9._-]+"),
+    re.compile(rb"/Users/[A-Za-z0-9._-]+"),
+    re.compile(rb"/Volumes/[A-Za-z0-9._-]+"),
+    re.compile(rb"/home/[A-Za-z0-9._-]+"),
+    re.compile(rb"[C-G]:\\+[A-Za-z0-9._-]{2,}\\+"),
+    re.compile(
+        rb"[A-Za-z]:\\+(?i:users|windows|program files|appdata|documents|desktop|temp)\\+"
+    ),
 )
+
+ABSOLUTE_MEMBER_PATTERN = re.compile(r"(?i)^[a-z]:[\\/]")
 
 # Root-level private directories that MANIFEST.in must exclude when present.
 MANIFEST_EXCLUDED_DIRECTORIES = (
@@ -63,31 +71,41 @@ MANIFEST_EXCLUDED_DIRECTORIES = (
     ".workbuddy",
 )
 
-TEXT_LIMIT_BYTES = 1024 * 1024
+# Archives are streamed in overlapping chunks: no file is skipped for its size.
+SCAN_CHUNK_BYTES = 1024 * 1024
+SCAN_OVERLAP_BYTES = 4096
+
+
+def _unique_match(pattern: str, text: str, label: str) -> str:
+    found = list(re.finditer(pattern, text))
+    if not found:
+        raise ValueError(label + " 缺少版本声明")
+    if len(found) > 1:
+        raise ValueError(label + " 重复声明版本，无法确定唯一版本")
+    return found[0].group(1)
 
 
 def _project_version(text: str) -> str:
     section = re.search(r"(?ms)^\[project\]\s*$(.*?)(?=^\[|\Z)", text)
     if section is None:
         raise ValueError("pyproject.toml 缺少 [project]")
-    found = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', section.group(1))
-    if found is None:
-        raise ValueError("pyproject.toml 缺少 [project].version")
-    return found.group(1)
+    return _unique_match(
+        r'(?m)^version\s*=\s*["\']([^"\']+)["\']', section.group(1),
+        "pyproject.toml [project].version",
+    )
 
 
 def _init_version(text: str) -> str:
-    found = re.search(r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', text)
-    if found is None:
-        raise ValueError("根 __init__.py 缺少 __version__")
-    return found.group(1)
+    return _unique_match(
+        r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', text, "根 __init__.py __version__",
+    )
 
 
 def _schema_version(text: str) -> str:
-    found = re.search(r'(?m)^PACKAGE_VERSION\s*=\s*["\']([^"\']+)["\']', text)
-    if found is None:
-        raise ValueError("scripts/akb_schema.py 缺少 PACKAGE_VERSION")
-    return found.group(1)
+    return _unique_match(
+        r'(?m)^PACKAGE_VERSION\s*=\s*["\']([^"\']+)["\']', text,
+        "scripts/akb_schema.py PACKAGE_VERSION",
+    )
 
 
 def read_versions(root: Path = ROOT) -> "dict":
@@ -123,23 +141,35 @@ def assert_root_version_matches(root: Path = ROOT) -> None:
     assert_version_consistency(root)
 
 
-def _manifest_rules(root: Path) -> "set":
+def _manifest_rules(root: Path) -> "tuple":
+    """Return (directories fully excluded, single files excluded).
+
+    ``exclude vault`` removes only the entry named ``vault`` and leaves
+    ``vault/note.md`` in the FileList, so a directory counts as excluded only
+    with ``recursive-exclude <dir> *`` or ``prune <dir>``.
+    """
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
         raise ValueError("缺少 MANIFEST.in")
-    excluded = set()
+    directories = set()
+    files = set()
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
         tokens = line.split()
         command = tokens[0].casefold()
-        if command in {"recursive-exclude", "prune"} and len(tokens) > 1:
-            excluded.add(tokens[1].strip("'\"").rstrip("/"))
+        if command == "prune" and len(tokens) > 1:
+            directories.add(tokens[1].strip("'\"").rstrip("/"))
+        elif command == "recursive-exclude" and len(tokens) > 2:
+            name = tokens[1].strip("'\"").rstrip("/")
+            patterns = [token.strip("'\"") for token in tokens[2:]]
+            if "*" in patterns:
+                directories.add(name)
         elif command in {"exclude", "global-exclude"}:
             for token in tokens[1:]:
-                excluded.add(token.strip("'\"").rstrip("/"))
-    return excluded
+                files.add(token.strip("'\"").rstrip("/"))
+    return directories, files
 
 
 def check_packaging_config(root: Path = ROOT) -> None:
@@ -151,16 +181,16 @@ def check_packaging_config(root: Path = ROOT) -> None:
     if not re.search(r"(?m)^include-package-data\s*=\s*false\s*$", text):
         raise ValueError("pyproject.toml 必须设置 include-package-data = false")
 
-    excluded = _manifest_rules(root)
+    directories, files = _manifest_rules(root)
     missing = []
     for name in MANIFEST_EXCLUDED_DIRECTORIES:
-        if (Path(root) / name).exists() and name not in excluded:
+        if (Path(root) / name).exists() and name not in directories:
             missing.append(name + "/")
     for name in sorted(FORBIDDEN_NAMES):
-        if (Path(root) / name).exists() and name not in excluded:
+        if (Path(root) / name).exists() and name not in files:
             missing.append(name)
     if missing:
-        raise ValueError("MANIFEST.in 未排除私有本机文件: " + ", ".join(sorted(missing)))
+        raise ValueError("MANIFEST.in 未完整排除私有本机文件: " + ", ".join(sorted(missing)))
 
 
 def _is_wheel(path: Path) -> bool:
@@ -181,39 +211,81 @@ def distribution_artifacts(root: Path = ROOT) -> "list":
     )
 
 
-def _archive_members(path: Path) -> "list":
-    """Return (member name, decoded text or None) pairs for a wheel or sdist."""
-    members = []
-    if _is_wheel(path) or zipfile.is_zipfile(str(path)):
+def _is_zip(path: Path) -> bool:
+    return _is_wheel(path) or zipfile.is_zipfile(str(path))
+
+
+def _archive_names(path: Path) -> "list":
+    names = []
+    if _is_zip(path):
+        with zipfile.ZipFile(str(path)) as archive:
+            for info in archive.infolist():
+                if not info.is_dir():
+                    names.append(info.filename)
+        return names
+    with tarfile.open(str(path), "r:*") as archive:
+        for member in archive.getmembers():
+            if member.isfile():
+                names.append(member.name)
+    return names
+
+
+def _stream_leak(handle) -> "object":
+    """Return the first private path in a binary stream, scanning it in full."""
+    carry = b""
+    while True:
+        chunk = handle.read(SCAN_CHUNK_BYTES)
+        if not chunk:
+            return None
+        window = carry + chunk
+        for pattern in PRIVATE_PATH_PATTERNS:
+            found = pattern.search(window)
+            if found is not None:
+                return found.group(0).decode("utf-8", "replace")
+        carry = window[-SCAN_OVERLAP_BYTES:]
+
+
+def _content_leaks(path: Path) -> "list":
+    leaks = []
+    if _is_zip(path):
         with zipfile.ZipFile(str(path)) as archive:
             for info in archive.infolist():
                 if info.is_dir():
                     continue
-                text = None
-                if info.file_size <= TEXT_LIMIT_BYTES:
-                    try:
-                        text = archive.read(info.filename).decode("utf-8")
-                    except (UnicodeDecodeError, RuntimeError, zipfile.BadZipFile):
-                        text = None
-                members.append((info.filename, text))
-        return members
+                with archive.open(info) as handle:
+                    leak = _stream_leak(handle)
+                if leak is not None:
+                    leaks.append((info.filename, leak))
+        return leaks
     with tarfile.open(str(path), "r:*") as archive:
         for member in archive.getmembers():
             if not member.isfile():
                 continue
-            text = None
-            if member.size <= TEXT_LIMIT_BYTES:
-                handle = archive.extractfile(member)
-                if handle is not None:
-                    try:
-                        text = handle.read().decode("utf-8")
-                    except UnicodeDecodeError:
-                        text = None
-            members.append((member.name, text))
-    return members
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            with handle:
+                leak = _stream_leak(handle)
+            if leak is not None:
+                leaks.append((member.name, leak))
+    return leaks
+
+
+def _member_name_reason(name: str) -> "object":
+    normalized = name.replace("\\", "/")
+    if normalized.startswith("//"):
+        return "UNC 绝对路径成员名: " + name
+    if normalized.startswith("/"):
+        return "绝对路径成员名: " + name
+    if ABSOLUTE_MEMBER_PATTERN.match(normalized):
+        return "Windows 盘符绝对路径成员名: " + name
+    return None
 
 
 def _forbidden_reason(name: str, kind: str) -> "object":
+    reason = _member_name_reason(name)
+    if reason is not None:
+        return reason
     parts = [part for part in name.replace("\\", "/").split("/") if part not in ("", ".")]
     if not parts:
         return None
@@ -237,18 +309,13 @@ def artifact_violations(path: Path) -> "list":
     """Return a deterministic list of private-data violations in one artifact."""
     kind = "wheel" if _is_wheel(path) else "sdist"
     violations = []
-    names = set()
-    for name, text in _archive_members(path):
-        names.add(name)
+    names = _archive_names(path)
+    for name in names:
         reason = _forbidden_reason(name, kind)
         if reason is not None:
             violations.append("%s (%s)" % (name, reason))
-        if text is not None:
-            for pattern in PRIVATE_PATH_PATTERNS:
-                matched = pattern.search(text)
-                if matched is not None:
-                    violations.append("%s (泄露本机路径: %s)" % (name, matched.group(0)))
-                    break
+    for name, leak in _content_leaks(path):
+        violations.append("%s (泄露本机路径: %s)" % (name, leak))
     if kind == "wheel":
         missing = sorted(REQUIRED_WHEEL_FILES.difference(names))
         if missing:
@@ -286,7 +353,10 @@ def main() -> int:
             "no private data, required runtime files present." % (version, inspected)
         )
     else:
-        print("Version %s consistent; packaging config excludes private state." % version)
+        print(
+            "Version %s consistent; MANIFEST.in rules verified "
+            "(no dist artifacts were inspected)." % version
+        )
     return 0
 
 

@@ -15,7 +15,20 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import akb_schema  # noqa: E402
 import check_distribution  # noqa: E402
 
-REQUIRED_WHEEL_CONTENT = "\n".join(sorted(check_distribution.REQUIRED_WHEEL_FILES))
+BACKSLASH = chr(92)
+
+
+def posix_leak() -> str:
+    return "/" + "Users" + "/alice/vault/note.md"
+
+
+def volumes_leak() -> str:
+    return "/" + "Volumes" + "/disk/private/note.md"
+
+
+def windows_leak() -> str:
+    return "C:" + BACKSLASH + "Users" + BACKSLASH + "alice" + BACKSLASH + "note.md"
+
 
 
 class VersionSourceTests(unittest.TestCase):
@@ -73,6 +86,14 @@ class VersionSourceTests(unittest.TestCase):
         self.write_versions("3.1.0", "3.1.0", "3.0.9")
         with self.assertRaisesRegex(ValueError, "三处版本号必须完全一致"):
             check_distribution.assert_root_version_matches(self.root)
+
+    def test_duplicate_version_declaration_is_rejected(self) -> None:
+        self.write_versions("1.0.0", "1.0.0", "1.0.0")
+        (self.root / "scripts" / "akb_schema.py").write_text(
+            'PACKAGE_VERSION = "1.0.0"\nPACKAGE_VERSION = "9.9.9"\n', encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "重复声明版本"):
+            check_distribution.assert_version_consistency(self.root)
 
     def test_repository_declarations_agree_without_literal_versions(self) -> None:
         version = check_distribution.assert_version_consistency(ROOT)
@@ -141,6 +162,41 @@ class PackagingConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "include-package-data"):
             check_distribution.check_packaging_config(self.root)
 
+    def test_plain_exclude_of_a_directory_does_not_cover_nested_files(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "vault" / "note.md").write_text("secret\n", encoding="utf-8")
+        (self.root / "vault" / ".distiller").mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "include README.md\nexclude vault\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault/"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_prune_or_recursive_star_satisfies_directory_exclusion(self) -> None:
+        self.write_pyproject()
+        for name in ("vault", ".distiller"):
+            (self.root / name).mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nrecursive-exclude .distiller *\n", encoding="utf-8",
+        )
+        self.assertIsNone(check_distribution.check_packaging_config(self.root))
+
+    def test_partial_recursive_pattern_is_not_full_coverage(self) -> None:
+        self.write_pyproject()
+        (self.root / "vault").mkdir()
+        (self.root / "MANIFEST.in").write_text(
+            "recursive-exclude vault *.md\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault/"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_exclude_entry_still_satisfies_file_rule(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text("exclude config.json\n", encoding="utf-8")
+        self.assertIsNone(check_distribution.check_packaging_config(self.root))
+
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))
 
@@ -200,6 +256,73 @@ class ArtifactTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "泄露本机路径"):
             check_distribution.assert_artifact_clean(wheel)
+
+    def test_wheel_rejects_absolute_member_names(self) -> None:
+        cases = (
+            (posix_leak(), "绝对路径成员名"),
+            (volumes_leak(), "绝对路径成员名"),
+            (windows_leak(), "Windows 盘符"),
+            ("D:/data/private/note.md", "Windows 盘符"),
+            ("//server/share/note.md", "UNC"),
+        )
+        for name, expected in cases:
+            with self.subTest(name=name):
+                wheel = self.write_wheel(extra={name: "x\n"})
+                with self.assertRaises(ValueError) as raised:
+                    check_distribution.assert_artifact_clean(wheel)
+                self.assertIn(expected, str(raised.exception))
+                wheel.unlink()
+
+    def test_sdist_rejects_absolute_member_name(self) -> None:
+        sdist = self.write_sdist({
+            "demo_package-1.0.0/README.md": "safe\n",
+            posix_leak(): "x\n",
+        })
+        with self.assertRaisesRegex(ValueError, "绝对路径成员名"):
+            check_distribution.assert_artifact_clean(sdist)
+
+    def test_text_larger_than_one_mebibyte_is_fully_scanned(self) -> None:
+        filler = "safe line\n" * (1024 * 1024 // 10 + 500)
+        lowercase_windows = "c:" + BACKSLASH + "Users" + BACKSLASH + "alice" + BACKSLASH + "note.md"
+        for label, leak in (
+            ("posix", posix_leak()),
+            ("volumes", volumes_leak()),
+            ("windows", windows_leak()),
+            ("windows-lowercase", lowercase_windows),
+        ):
+            with self.subTest(label=label, kind="wheel"):
+                wheel = self.write_wheel(extra={"akb_runtime/big.log": filler + leak + "\n"})
+                with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+                    check_distribution.assert_artifact_clean(wheel)
+                wheel.unlink()
+            with self.subTest(label=label, kind="sdist"):
+                sdist = self.write_sdist({
+                    "demo_package-1.0.0/README.md": "safe\n",
+                    "demo_package-1.0.0/big.log": filler + leak + "\n",
+                })
+                with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+                    check_distribution.assert_artifact_clean(sdist)
+                sdist.unlink()
+
+    def test_leak_straddling_a_scan_chunk_boundary_is_detected(self) -> None:
+        boundary = check_distribution.SCAN_CHUNK_BYTES
+        prefix = "a\n" * (boundary // 2)
+        payload = prefix + posix_leak()
+        self.assertGreater(len(payload), boundary)
+        wheel = self.write_wheel(extra={"akb_runtime/boundary.log": payload})
+        with self.assertRaisesRegex(ValueError, "泄露本机路径"):
+            check_distribution.assert_artifact_clean(wheel)
+
+    def test_large_clean_member_still_passes(self) -> None:
+        wheel = self.write_wheel(extra={"akb_runtime/big.log": "safe line\n" * 200000})
+        self.assertIsNone(check_distribution.assert_artifact_clean(wheel))
+
+    def test_regex_escape_text_is_not_flagged_as_a_windows_path(self) -> None:
+        payload = (
+            'pattern = r"(?ms)^  %s:' + BACKSLASH + "s*$" + BACKSLASH + "n(.*?)" + BACKSLASH + 'Z"'
+        )
+        wheel = self.write_wheel(extra={"akb_runtime/scripts/safe_regex.py": payload + "\n"})
+        self.assertIsNone(check_distribution.assert_artifact_clean(wheel))
 
     def test_wheel_missing_runtime_files_is_rejected(self) -> None:
         wheel = self.write_wheel(omit_required=True, extra={"akb_runtime/__init__.py": "\n"})
