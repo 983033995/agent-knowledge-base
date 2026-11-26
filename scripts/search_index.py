@@ -555,6 +555,10 @@ class IndexUnavailable(OSError):
     """The disposable index cannot serve this request; read Markdown instead."""
 
 
+class SearchIndexUnavailableError(ValueError):
+    """Hook fast-recall cannot rebuild the index inline; a background warmup must do it."""
+
+
 def _guard_index_path(db_path: Path) -> None:
     for path in (db_path, *db_path.parents):
         # macOS exposes these system directories through fixed aliases.
@@ -604,7 +608,7 @@ def _open_index_db(db_path: Path, *, writable: bool) -> sqlite3.Connection | Non
         else:
             os.close(fd)
     mode = "rw" if writable else "ro"
-    conn = sqlite3.connect(db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=0)
+    conn = sqlite3.connect(db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=0.25)
     try:
         if writable:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -738,6 +742,80 @@ def _reference_keys(relative: str, title: str) -> set[str]:
     return {norm, norm.removesuffix(".md"), name, name.removesuffix(".md"), title.casefold()}
 
 
+def _require_index_warmup() -> None:
+    os.environ["AKB_INDEX_NEEDS_WARMUP"] = "1"
+    raise SearchIndexUnavailableError("index warmup required")
+
+
+def _probe_fast_index(db_path: Path) -> tuple[int, bool, bool, str] | None:
+    """Return (user_version, notes_readable, fts5, vault) or None when the file is unreadable."""
+    conn = None
+    try:
+        conn = _open_index_db(db_path, writable=False)
+        if conn is None:
+            return None
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(version_row[0] if version_row else 0)
+        master = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes'"
+        ).fetchone()
+        if master is None:
+            return (version, False, False, "")
+        conn.execute("SELECT id FROM notes LIMIT 1").fetchone()
+        fts_row = conn.execute("SELECT value FROM meta WHERE key='fts5_enabled'").fetchone()
+        vault_row = conn.execute("SELECT value FROM meta WHERE key='vault'").fetchone()
+        fts5 = fts_row is not None and fts_row[0] == "1"
+        indexed_vault = "" if vault_row is None else str(vault_row[0])
+        return (version, True, fts5, indexed_vault)
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _exclusive_lock_available(db_path: Path) -> bool:
+    _guard_index_path(db_path)
+    lock_path = db_path.with_name(db_path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def _fast_recall_existing(db_path: Path, vault: Path) -> tuple[Path, bool] | None:
+    """Avoid a cold rebuild inside a hook. None means the normal sync may continue."""
+    if not db_path.is_file():
+        _require_index_warmup()
+    probed = _probe_fast_index(db_path)
+    if probed is None or probed[0] != INDEX_SCHEMA_VERSION or not probed[1] or probed[3] != str(vault):
+        _require_index_warmup()
+    assert probed is not None
+    if not _exclusive_lock_available(db_path):
+        return (db_path, probed[2])
+    return None
+
+
+def _readonly_fast_index(db_path: Path) -> tuple[Path, bool]:
+    probed = _probe_fast_index(db_path)
+    if probed is None or probed[0] != INDEX_SCHEMA_VERSION or not probed[1]:
+        _require_index_warmup()
+    assert probed is not None
+    return (db_path, probed[2])
+
+
+def _schema_for_sync(
+    conn: sqlite3.Connection, vault: Path,
+) -> tuple[bool, dict[str, tuple[int, int, int]]]:
+    if os.environ.get("AKB_HOOK_FAST_RECALL") == "1":
+        _require_index_warmup()
+    return (_ensure_schema(conn, vault), {})
+
+
 def sync_index(
     *,
     vault: Path,
@@ -765,6 +843,12 @@ def sync_index(
         except (OSError, ValueError):
             continue
 
+    fast_recall = os.environ.get("AKB_HOOK_FAST_RECALL") == "1"
+    if fast_recall:
+        fast_hit = _fast_recall_existing(db_path, vault)
+        if fast_hit is not None:
+            return fast_hit
+
     # An unchanged Vault only opens SQLite in read mode and never reads the legacy JSON.
     try:
         with _read_index(db_path) as conn:
@@ -772,50 +856,63 @@ def sync_index(
             migrated = conn is not None and _legacy_migrated(conn, base_index_path, db_path, state)
         if state is not None and migrated and not any(_sync_delta(state[1], entries, scoped_directories)):
             return db_path, state[0]
+    except BlockingIOError:
+        if not fast_recall:
+            raise
+        return _readonly_fast_index(db_path)
     except IndexUnavailable as exc:
+        if fast_recall:
+            _require_index_warmup()
         if not isinstance(exc.__cause__, sqlite3.DatabaseError) or not _is_corrupt(exc.__cause__):
             raise
 
-    with _index_writer(db_path):
-        conn = None
-        try:
+    try:
+        with _index_writer(db_path):
+            conn = None
             try:
-                conn = _open_index_db(db_path, writable=True)
-                assert conn is not None
-                state = _index_state(conn, vault)
-                if state is None:
-                    state = (_ensure_schema(conn, vault), {})
+                try:
+                    conn = _open_index_db(db_path, writable=True)
+                    assert conn is not None
+                    state = _index_state(conn, vault)
+                    if state is None:
+                        state = _schema_for_sync(conn, vault)
+                except sqlite3.DatabaseError as exc:
+                    if not _is_corrupt(exc):
+                        raise
+                    if fast_recall:
+                        _require_index_warmup()
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    _guard_index_path(db_path)
+                    for suffix in ("-wal", "-shm", "-journal", ""):
+                        db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+                    conn = _open_index_db(db_path, writable=True)
+                    assert conn is not None
+                    state = _schema_for_sync(conn, vault)
+                fts5, existing = state
+                if not _legacy_migrated(conn, base_index_path, db_path, state):
+                    _write_legacy_json_tombstone(
+                        base_index_path, db_path, vault, atomic_write=atomic_write_fn, now_iso=now_iso,
+                    )
+                    conn.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_json', ?)", (str(base_index_path),))
+                stale, changed = _sync_delta(existing, entries, scoped_directories)
+                if stale or changed:
+                    _apply_index_delta(
+                        conn, entries, existing, stale, changed, fts5,
+                        read_note_fn, redact_value_fn, redact_text_fn, note_title_fn, note_text_fn,
+                        clean_excerpt_fn, wikilink_targets_fn,
+                    )
+                return db_path, fts5
             except sqlite3.DatabaseError as exc:
-                if not _is_corrupt(exc):
-                    raise
+                raise IndexUnavailable("检索索引暂不可用") from exc
+            finally:
                 if conn is not None:
                     conn.close()
-                    conn = None
-                _guard_index_path(db_path)
-                for suffix in ("-wal", "-shm", "-journal", ""):
-                    db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
-                conn = _open_index_db(db_path, writable=True)
-                assert conn is not None
-                state = (_ensure_schema(conn, vault), {})
-            fts5, existing = state
-            if not _legacy_migrated(conn, base_index_path, db_path, state):
-                _write_legacy_json_tombstone(
-                    base_index_path, db_path, vault, atomic_write=atomic_write_fn, now_iso=now_iso,
-                )
-                conn.execute("INSERT OR REPLACE INTO meta VALUES ('legacy_json', ?)", (str(base_index_path),))
-            stale, changed = _sync_delta(existing, entries, scoped_directories)
-            if stale or changed:
-                _apply_index_delta(
-                    conn, entries, existing, stale, changed, fts5,
-                    read_note_fn, redact_value_fn, redact_text_fn, note_title_fn, note_text_fn,
-                    clean_excerpt_fn, wikilink_targets_fn,
-                )
-            return db_path, fts5
-        except sqlite3.DatabaseError as exc:
-            raise IndexUnavailable("检索索引暂不可用") from exc
-        finally:
-            if conn is not None:
-                conn.close()
+    except BlockingIOError:
+        if not fast_recall:
+            raise
+        return _readonly_fast_index(db_path)
 
 
 def _legacy_migrated(

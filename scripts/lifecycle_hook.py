@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ import lifecycle
 
 SOURCES = ("qoder", "cursor", "codex", "workbuddy", "antigravity")
 EVENTS = ("start", "stop", "end")
+_MAX_STDIN_CHARS = 1048576
 
 
 def _reject_constant(value: str) -> None:
@@ -70,23 +73,62 @@ def normalize_event(source: str, payload: dict[str, Any]) -> dict[str, Any] | No
     return event
 
 
+def _distiller_autostart_enabled() -> bool:
+    value = os.environ.get("AKB_DISTILLER_AUTOSTART", "1")
+    return str(value).strip().lower() not in {"0", "false", "no"}
+
+
+def _maybe_warm_index(context: str) -> None:
+    if context:
+        return
+    if os.environ.get("AKB_INDEX_NEEDS_WARMUP") != "1":
+        return
+    if not _distiller_autostart_enabled():
+        return
+    env = dict(os.environ)
+    env.pop("AKB_HOOK_FAST_RECALL", None)
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).with_name("akb.py")), "search", "", "--limit", "1"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=env,
+    )
+    os.environ.pop("AKB_INDEX_NEEDS_WARMUP", None)
+
+
+def _recall_start(source: str, event: dict[str, Any]) -> dict[str, Any] | None:
+    if source == "antigravity":
+        query = str(event.get("last_user_input") or "").strip()[:300]
+        context = lifecycle.recall(event.get("cwd", ""), query=query, allow_global=True)
+        _maybe_warm_index(context)
+        if not context:
+            return {}
+        return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+    context = lifecycle.recall(event["cwd"])
+    _maybe_warm_index(context)
+    if not context:
+        return None
+    if source == "cursor":
+        return {"additional_context": context}
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+
+
 def run(source: str, event_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     event = normalize_event(source, payload)
     if event is None:
         return {} if source == "antigravity" else None
     if event_name == "start":
-        if source == "antigravity":
-            query = str(event.get("last_user_input") or "").strip()[:300]
-            context = lifecycle.recall(event.get("cwd", ""), query=query, allow_global=True)
-            if not context:
-                return {}
-            return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
-        context = lifecycle.recall(event["cwd"])
-        if not context:
-            return None
-        if source == "cursor":
-            return {"additional_context": context}
-        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+        previous_fast = os.environ.get("AKB_HOOK_FAST_RECALL")
+        os.environ["AKB_HOOK_FAST_RECALL"] = "1"
+        try:
+            return _recall_start(source, event)
+        finally:
+            if previous_fast is None:
+                os.environ.pop("AKB_HOOK_FAST_RECALL", None)
+            else:
+                os.environ["AKB_HOOK_FAST_RECALL"] = previous_fast
     if source == "antigravity":
         if str(event.get("termination_reason") or "").upper() in {"USER_CANCELED", "ERROR"}:
             return {}
@@ -105,8 +147,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("source", choices=SOURCES)
     parser.add_argument("event", choices=EVENTS)
     args = parser.parse_args(argv)
+    raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+    if len(raw) > _MAX_STDIN_CHARS:
+        # Fixed text only: never echo the payload.
+        print("akb lifecycle hook: input exceeds size limit", file=sys.stderr)
+        if args.source == "antigravity":
+            print("{}")
+        return 0
     try:
-        payload = json.loads(sys.stdin.read(), parse_constant=_reject_constant, object_pairs_hook=_object)
+        payload = json.loads(raw, parse_constant=_reject_constant, object_pairs_hook=_object)
         if not isinstance(payload, dict):
             return 0
         output = run(args.source, args.event, payload)
