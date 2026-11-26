@@ -175,8 +175,9 @@ def _manifest_lines(root: Path) -> "list":
 
     Each physical line has its comment removed before continuation handling.
     A comment-only line is skipped before joining and keeps a pending join
-    alive, while a blank line joins into the pending text and ends it, which is
-    exactly what distutils.text_file.TextFile does.
+    alive, while a blank line joins into the pending text and ends it. The
+    continuation line is lstripped first (collapse_join), matching
+    distutils.text_file.TextFile as used by setuptools.
     """
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
@@ -190,7 +191,7 @@ def _manifest_lines(root: Path) -> "list":
             if line.strip() == "":
                 continue
         if pending is not None:
-            line = pending + line
+            line = pending + line.lstrip()
             pending = None
         line = line.rstrip()
         if line == "":

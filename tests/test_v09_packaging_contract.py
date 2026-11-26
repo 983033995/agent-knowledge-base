@@ -391,6 +391,20 @@ class PackagingConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config.json"):
             check_distribution.check_packaging_config(self.root)
 
+    def test_continuation_collapses_indentation(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "exclude config.json distiller.json\ninclude *.\\\n    json\n", encoding="utf-8",
+        )
+        self.assertEqual(check_distribution._manifest_lines(self.root), [
+            "exclude config.json distiller.json",
+            "include *.json",
+        ])
+        with self.assertRaisesRegex(ValueError, "config.json"):
+            check_distribution.check_packaging_config(self.root)
+
     def test_manifest_parser_matches_text_file(self) -> None:
         try:
             from distutils.text_file import TextFile
@@ -402,6 +416,7 @@ class PackagingConfigTests(unittest.TestCase):
             "prune vault\ninclude \\\n\n*.json\n",
             "include a\\#b.md\n",
             "include README.md\nexclude config.json\n",
+            "include *.\\\n    json\n",
         )
         for body in fixtures:
             with self.subTest(body=body):
@@ -409,7 +424,7 @@ class PackagingConfigTests(unittest.TestCase):
                 expected = []
                 reader = TextFile(
                     filename=str(self.root / "MANIFEST.in"), strip_comments=1,
-                    skip_blanks=1, rstrip_ws=1, join_lines=1,
+                    skip_blanks=1, rstrip_ws=1, join_lines=1, collapse_join=1,
                 )
                 try:
                     while True:
