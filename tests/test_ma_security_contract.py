@@ -123,13 +123,19 @@ class SecurityContractTests(unittest.TestCase):
             "<https://example.com:443> <dev@example.org>",
             "`https://example.com:443` `dev@example.org`",
             "(https://example.com:443) (dev@example.org)",
-            "https://example.com:443,dev@example.org",
             "[https://example.com:443] dev@example.org",
             "{https://example.com:443} dev@example.org",
         )
         for sample in unchanged:
             with self.subTest(sample=sample):
                 self.assertEqual(akb.redact_text(sample), sample)
+        # P2 residual: a comma is legal in userinfo, so an unquoted
+        # "ordinary URL,email" pair is one authority and the port is rewritten.
+        # Quoted, bracketed and parenthesized neighbours above stay unchanged.
+        self.assertEqual(
+            akb.redact_text("https://example.com:443,dev@example.org"),
+            "https://example.com:[REDACTED]@example.org",
+        )
         redacted = {
             "postgres://u:p1@[::1]:5432/db": "postgres://u:[REDACTED]@[::1]:5432/db",
             "(postgres://u:p1@h1/db)": "(postgres://u:[REDACTED]@h1/db)",
@@ -143,6 +149,30 @@ class SecurityContractTests(unittest.TestCase):
                 self.assertEqual(cleaned, expected)
                 self.assertNotIn("p1", cleaned)
                 self.assertNotIn("p2", cleaned)
+
+    def test_userinfo_punctuation_in_connection_password_is_redacted(self) -> None:
+        samples = {
+            "postgres://user:synthetic,pass@db.example/app":
+                "postgres://user:[REDACTED]@db.example/app",
+            "postgres://user:o'brien@db.example/app":
+                "postgres://user:[REDACTED]@db.example/app",
+            "postgres://user:p(a)ss@db.example/app":
+                "postgres://user:[REDACTED]@db.example/app",
+            "postgres://user:a'b(c),d@db.example/app":
+                "postgres://user:[REDACTED]@db.example/app",
+            '{"db":"postgres://user:synthetic,pass@db.example/app"}':
+                '{"db":"postgres://user:[REDACTED]@db.example/app"}',
+            '{"db":"postgres://user:o\'brien(a)@db.example/app"}':
+                '{"db":"postgres://user:[REDACTED]@db.example/app"}',
+        }
+        for raw, expected in samples.items():
+            with self.subTest(raw=raw):
+                cleaned = akb.redact_text(raw)
+                self.assertEqual(cleaned, expected)
+                self.assertNotIn("synthetic", cleaned)
+                self.assertNotIn("o'brien", cleaned)
+                self.assertNotIn("p(a)ss", cleaned)
+                self.assertEqual(akb.redact_text(cleaned), expected)
 
     def test_dotted_text_redaction_stays_under_budget(self) -> None:
         text = ("a.b.c." * 3334)[:20000]

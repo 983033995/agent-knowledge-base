@@ -259,60 +259,93 @@ def short_hash(value: str, length: int = 10) -> str:
 
 
 _SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
-# Stop userinfo at structural separators as well as RFC authority delimiters.
-# A raw quote, comma, bracket or backtick otherwise glues the next URL or email
-# into this password. ``;`` and ``|`` stay inside userinfo so passwords may
-# contain them; scanning resumes after ``@`` and still reaches a later scheme.
-_AUTHORITY_DELIMS = frozenset("/?#\"'`<>,()[]{}")
+# Whitespace is also a terminator. Comma, apostrophe and parentheses may occur
+# inside RFC 3986 userinfo, so they end an authority only when the scheme is
+# wrapped by a matching quote or "(".
+_ALWAYS_STRONG_TERMINATORS = frozenset({"/", "?", "#", '"', "<", ">", "`"})
+
+
+def _ascii_alpha(char: str) -> bool:
+    return "A" <= char <= "Z" or "a" <= char <= "z"
+
+
+def _connection_schemes(value: str) -> list[tuple[int, int]]:
+    """Return ``(scheme_start, marker)`` for each ``scheme://``.
+
+    ``scheme`` matches ``[A-Za-z][A-Za-z0-9+.-]*`` immediately before ``://``.
+    """
+    found: list[tuple[int, int]] = []
+    pos = 0
+    length = len(value)
+    while pos < length:
+        marker = value.find("://", pos)
+        if marker < 0:
+            break
+        start = marker
+        while start > 0 and value[start - 1] in _SCHEME_CHARS:
+            start -= 1
+        scheme = start
+        while scheme < marker and not _ascii_alpha(value[scheme]):
+            scheme += 1
+        if scheme < marker:
+            found.append((scheme, marker))
+        pos = marker + 3
+    return found
 
 
 def _redact_connection_passwords(value: str) -> str:
     """Replace only the password in ``scheme://user:password@host``.
 
-    Authority ends at the first ``/``, ``?``, ``#``, whitespace, quote, comma,
-    angle bracket, backtick or bracket. A port, path, query or neighbouring
-    email is therefore not read as a password. After a password is replaced,
-    scanning resumes at the character following that ``@`` so a later
-    ``scheme://`` is not skipped. The scan is anchored on ``://`` and advances
-    every iteration, so dotted prose stays linear.
+    For each scheme, the authority candidate runs from after ``://`` to the
+    earlier of the next scheme and the first strong terminator: whitespace,
+    slash, question mark, hash, double quote, angle brackets or backtick.
+    A scheme preceded by an apostrophe or opening parenthesis also stops at
+    that closer. The last ``@`` in the candidate ends userinfo; when userinfo
+    contains ``:``, everything after the first ``:`` up to that ``@`` becomes
+    ``[REDACTED]`` and scanning resumes after the ``@``. No ``@`` or no ``:``
+    leaves the text unchanged. The walk is linear in the input length.
     """
     if "://" not in value:
+        return value
+    schemes = _connection_schemes(value)
+    if not schemes:
         return value
     parts: list[str] = []
     cursor = 0
     length = len(value)
-    while cursor < length:
-        marker = value.find("://", cursor)
-        if marker < 0:
-            parts.append(value[cursor:])
-            break
-        scheme_start = marker
-        while scheme_start > cursor and value[scheme_start - 1] in _SCHEME_CHARS:
-            scheme_start -= 1
-        anchor = scheme_start
-        while anchor < marker and not (value[anchor].isascii() and value[anchor].isalpha()):
-            anchor += 1
+    next_index = 0
+    scheme_count = len(schemes)
+    for scheme_start, marker in schemes:
+        if marker < cursor:
+            continue
         info_start = marker + 3
-        info_end = info_start
-        while info_end < length and not value[info_end].isspace() and value[info_end] not in _AUTHORITY_DELIMS:
-            info_end += 1
-        userinfo = value[info_start:info_end]
-        at = userinfo.find("@")
-        colon = userinfo.find(":")
-        if anchor < marker and 0 <= colon < at:
-            user = userinfo[:colon]
-            password = userinfo[colon + 1:at]
-            if user and password:
-                parts.append(value[cursor:anchor])
-                parts.append(value[anchor:info_start])
-                parts.append(user)
-                parts.append(":[REDACTED]@")
-                # Resume on the host side of ``@``. Jumping to the end of this
-                # authority would copy a following ``scheme://`` verbatim.
-                cursor = info_start + at + 1
-                continue
+        while next_index < scheme_count and schemes[next_index][0] < info_start:
+            next_index += 1
+        limit = schemes[next_index][0] if next_index < scheme_count else length
+        extra = None
+        if scheme_start > 0:
+            previous = value[scheme_start - 1]
+            if previous == "'":
+                extra = "'"
+            elif previous == "(":
+                extra = ")"
+        end = info_start
+        while end < limit:
+            char = value[end]
+            if char.isspace() or char in _ALWAYS_STRONG_TERMINATORS or char == extra:
+                break
+            end += 1
+        userinfo_end = value.rfind("@", info_start, end)
+        if userinfo_end < 0:
+            continue
+        colon = value.find(":", info_start, userinfo_end)
+        if colon < 0:
+            continue
         parts.append(value[cursor:info_start])
-        cursor = info_start
+        parts.append(value[info_start:colon])
+        parts.append(":[REDACTED]@")
+        cursor = userinfo_end + 1
+    parts.append(value[cursor:])
     return "".join(parts)
 
 
