@@ -7,14 +7,43 @@ import json
 import os
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 SEARCH_EXCERPT_CHARS = 1200
-INDEX_SCHEMA_VERSION = 2
+INDEX_SCHEMA_VERSION = 3
+DEFAULT_CANDIDATE_LIMIT = 2000
+MAX_CANDIDATE_BATCHES = 4
+TEST_FIXTURE_TYPES = ("test-fixture", "test_fixture")
+VALIDATION_FIXTURE_TYPES = ("validation", *TEST_FIXTURE_TYPES)
+CANONICAL_FIXTURE_TYPES = frozenset({"validation", "test-fixture"})
 _DISABLE_CJK_FRAGMENTS = False
+
+
+def normalize_type_token(value: Any) -> str:
+    """Normalize type/memory_type: strip Unicode whitespace & quotes, casefold, '_' -> '-'."""
+    if value is None or isinstance(value, bool):
+        return ""
+    token = str(value).strip()
+    for _ in range(3):
+        stripped = token.strip("\"'").strip()
+        if stripped == token:
+            break
+        token = stripped
+    return token.casefold().replace("_", "-")
+
+
+def memory_type_lineage_matches(output_memory_type: Any, source_memory_type: Any) -> bool:
+    """Compare output and source memory_type with legacy single-sided compatibility."""
+    out_type = normalize_type_token(output_memory_type)
+    src_type = normalize_type_token(source_memory_type)
+    if out_type and src_type:
+        return out_type == src_type
+    if src_type and not out_type:
+        return src_type not in CANONICAL_FIXTURE_TYPES
+    return True
 
 _CJK_SPAN_RE = re.compile(r"[\u3400-\u9fff]+")
 _TOKEN_RE = re.compile(r"[0-9a-zA-Z\u3400-\u9fff_.-]+")
@@ -840,8 +869,8 @@ def _apply_index_delta(
             except (OSError, RuntimeError):
                 resolved_pp = ""
         scope = str(clean_meta.get("scope") or "")
-        note_type = str(clean_meta.get("type") or "")
-        memory_type = str(clean_meta.get("memory_type") or "")
+        note_type = normalize_type_token(clean_meta.get("type"))
+        memory_type = normalize_type_token(clean_meta.get("memory_type"))
         status = str(clean_meta.get("status") or "active")
         source = str(clean_meta.get("source") or "")
         managed_by = str(clean_meta.get("managed_by") or "")
@@ -982,15 +1011,15 @@ def _candidate_filters(
 
     if not include_inactive:
         clauses.append("n.status NOT IN ('superseded', 'revoked', 'conflict', 'ignored', 'pending')")
-    requested = memory_type.casefold()
-    if requested in {"validation", "test-fixture"}:
-        clauses.append("(lower(n.note_type) = ? OR lower(n.memory_type) = ?)")
+    requested = normalize_type_token(memory_type)
+    if requested in CANONICAL_FIXTURE_TYPES:
+        clauses.append("(n.note_type = ? OR n.memory_type = ?)")
         params.extend([requested, requested])
     else:
-        clauses.append("lower(n.note_type) NOT IN ('validation', 'test-fixture')")
-        clauses.append("lower(n.memory_type) NOT IN ('validation', 'test-fixture')")
+        clauses.append("n.note_type NOT IN ('validation', 'test-fixture')")
+        clauses.append("n.memory_type NOT IN ('validation', 'test-fixture')")
         if requested:
-            clauses.append("akb_casefold(coalesce(nullif(n.memory_type, ''), n.note_type)) = ?")
+            clauses.append("coalesce(nullif(n.memory_type, ''), n.note_type) = ?")
             params.append(requested)
     if not include_sessions:
         clauses.append("n.note_type != 'session-evidence'")
@@ -1013,28 +1042,19 @@ def _candidate_filters(
     return " AND ".join(clauses) or "1=1", params
 
 
-def _text_candidates(
-    conn: sqlite3.Connection,
-    fts5: bool,
-    parsed_query: dict[str, Any],
-    filter_sql: str,
-    params: list[Any],
-    candidate_limit: int,
-) -> Iterator[tuple[Any, ...]]:
-    fields = "n.id, n.relative, n.modified, n.title, n.project, n.overview, n.haystack"
-    match_expr = _fts_match_expression(parsed_query)
-    if not fts5:
-        yield from conn.execute(f"SELECT {fields} FROM notes n WHERE {filter_sql}", params)
-        return
-    if match_expr:
-        yield from conn.execute(
-            f"""SELECT {fields} FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
-                WHERE notes_fts MATCH ? AND {filter_sql}
-                ORDER BY bm25(notes_fts, 0.0, 4.0, 1.0), n.modified DESC, n.relative
-                LIMIT ?""",
-            [match_expr, *params, candidate_limit],
-        )
+def _effective_candidate_limit(candidate_limit: int | None) -> int:
+    if candidate_limit is not None:
+        return max(1, int(candidate_limit))
+    raw = os.environ.get("AKB_SEARCH_CANDIDATE_LIMIT", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_CANDIDATE_LIMIT
 
+
+def _embedded_latin_terms(parsed_query: dict[str, Any]) -> list[str]:
     # unicode61 only matches tokens/prefixes. Supply embedded Latin terms (such
     # as needle in xneedle) to the same scorer, without rehydrating FTS matches.
     terms = list(dict.fromkeys([
@@ -1044,21 +1064,80 @@ def _text_candidates(
         # In mixed queries, tiny embedded fragments (one in exponential)
         # can drown out relevant CJK matches. FTS still handles short tokens.
         terms = [term for term in terms if len(term) >= 4]
-    if not terms:
+    return terms
+
+
+def _text_candidate_batches(
+    conn: sqlite3.Connection,
+    fts5: bool,
+    parsed_query: dict[str, Any],
+    filter_sql: str,
+    params: list[Any],
+    candidate_limit: int,
+    max_batches: int = MAX_CANDIDATE_BATCHES,
+) -> Iterator[list[tuple[Any, ...]]]:
+    fields = "n.id, n.relative, n.modified, n.title, n.project, n.overview, n.haystack"
+    if not fts5:
+        yield conn.execute(f"SELECT {fields} FROM notes n WHERE {filter_sql}", params).fetchall()
         return
+
+    match_expr = _fts_match_expression(parsed_query)
+    terms = _embedded_latin_terms(parsed_query)
+    fts_active = bool(match_expr)
+    infix_active = bool(terms)
+    if not fts_active and not infix_active:
+        return
+
     body_match = " OR ".join("instr(n.haystack, ?) > 0" for _ in terms)
     title_match = " OR ".join("instr(lower(n.title), ?) > 0" for _ in terms)
     not_in_fts = "AND n.id NOT IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?)" if match_expr else ""
-    yield from conn.execute(
-        f"""SELECT {fields} FROM notes n
-            WHERE {filter_sql} AND ({body_match}) {not_in_fts}
-            ORDER BY ({title_match}) DESC, n.modified DESC, n.relative
-            LIMIT ?""",
-        [*params, *terms, *([match_expr] if match_expr else []), *terms, candidate_limit],
-    )
+
+    for batch_idx in range(max(1, max_batches)):
+        if not fts_active and not infix_active:
+            break
+        offset = batch_idx * candidate_limit
+        batch_rows: list[tuple[Any, ...]] = []
+        if fts_active:
+            fts_rows = conn.execute(
+                f"""SELECT {fields} FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
+                    WHERE notes_fts MATCH ? AND {filter_sql}
+                    ORDER BY bm25(notes_fts, 0.0, 4.0, 1.0), n.modified DESC, n.relative
+                    LIMIT ? OFFSET ?""",
+                [match_expr, *params, candidate_limit, offset],
+            ).fetchall()
+            batch_rows.extend(fts_rows)
+            if len(fts_rows) < candidate_limit:
+                fts_active = False
+        if infix_active:
+            infix_rows = conn.execute(
+                f"""SELECT {fields} FROM notes n
+                    WHERE {filter_sql} AND ({body_match}) {not_in_fts}
+                    ORDER BY ({title_match}) DESC, n.modified DESC, n.relative
+                    LIMIT ? OFFSET ?""",
+                [*params, *terms, *([match_expr] if match_expr else []), *terms, candidate_limit, offset],
+            ).fetchall()
+            batch_rows.extend(infix_rows)
+            if len(infix_rows) < candidate_limit:
+                infix_active = False
+        if batch_rows:
+            yield batch_rows
 
 
-def _rank_candidate_ids(
+def _text_candidates(
+    conn: sqlite3.Connection,
+    fts5: bool,
+    parsed_query: dict[str, Any],
+    filter_sql: str,
+    params: list[Any],
+    candidate_limit: int,
+) -> Iterator[tuple[Any, ...]]:
+    for batch_rows in _text_candidate_batches(
+        conn, fts5, parsed_query, filter_sql, params, candidate_limit, max_batches=1,
+    ):
+        yield from batch_rows
+
+
+def _rank_candidate_batches(
     conn: sqlite3.Connection,
     fts5: bool,
     parsed_query: dict[str, Any],
@@ -1068,21 +1147,28 @@ def _rank_candidate_ids(
     params: list[Any],
     candidate_limit: int,
     page_size: int,
-) -> Iterator[tuple[int, int]]:
+    max_batches: int = MAX_CANDIDATE_BATCHES,
+) -> Iterator[list[tuple[int, int]]]:
     if parsed_query["raw"]:
-        ranked = []
-        for note_id, relative, modified, title, project, overview, haystack in _text_candidates(
-            conn, fts5, parsed_query, filter_sql, params, candidate_limit,
+        seen_ids: set[int] = set()
+        for batch_rows in _text_candidate_batches(
+            conn, fts5, parsed_query, filter_sql, params, candidate_limit, max_batches=max_batches,
         ):
-            score = score_note_record(
-                title_lower=title.lower(), haystack_lower=haystack, relative=relative,
-                metadata={"project": project, "project_overview": bool(overview)},
-                parsed_query=parsed_query, project_lower=project_lower, prefixes=prefixes,
-            )
-            if score > 0:
-                ranked.append((score, modified, relative, note_id))
-        ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
-        yield from ((note_id, score) for score, _, _, note_id in ranked)
+            ranked = []
+            for note_id, relative, modified, title, project, overview, haystack in batch_rows:
+                if note_id in seen_ids:
+                    continue
+                seen_ids.add(note_id)
+                score = score_note_record(
+                    title_lower=title.lower(), haystack_lower=haystack, relative=relative,
+                    metadata={"project": project, "project_overview": bool(overview)},
+                    parsed_query=parsed_query, project_lower=project_lower, prefixes=prefixes,
+                )
+                if score > 0:
+                    ranked.append((score, modified, relative, note_id))
+            if ranked:
+                ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
+                yield [(note_id, score) for score, _, _, note_id in ranked]
         return
 
     # Empty queries need only metadata. Page in final rank order so publication
@@ -1102,9 +1188,92 @@ def _rank_candidate_ids(
                 LIMIT ? OFFSET ?""",
             [*prefixes, project_lower, project_lower, project_lower, *params, page_size, offset],
         ).fetchall()
-        yield from batch
+        if batch:
+            yield batch
         if len(batch) < page_size:
             break
+
+
+def _rank_candidate_ids(
+    conn: sqlite3.Connection,
+    fts5: bool,
+    parsed_query: dict[str, Any],
+    prefixes: tuple[str, str, str, str],
+    project_lower: str,
+    filter_sql: str,
+    params: list[Any],
+    candidate_limit: int,
+    page_size: int,
+    max_batches: int = MAX_CANDIDATE_BATCHES,
+) -> Iterator[tuple[int, int]]:
+    for batch in _rank_candidate_batches(
+        conn, fts5, parsed_query, prefixes, project_lower,
+        filter_sql, params, candidate_limit, page_size, max_batches=max_batches,
+    ):
+        yield from batch
+
+
+def _hydrate_ranked_batch(
+    conn: sqlite3.Connection,
+    ranked_batch: list[tuple[int, int]],
+    page_size: int,
+) -> Iterator[dict[str, Any]]:
+    batch_iter = iter(ranked_batch)
+    while batch := list(islice(batch_iter, max(1, page_size))):
+        placeholders = ",".join("?" for _ in batch)
+        rows = {
+            note_id: (rel, modified, title, excerpt, meta_json)
+            for note_id, rel, modified, title, excerpt, meta_json in conn.execute(
+                f"""SELECT id, relative, modified, title, excerpt, metadata_json
+                    FROM notes WHERE id IN ({placeholders})""",
+                [note_id for note_id, _ in batch],
+            )
+        }
+        for note_id, score in batch:
+            rel, modified, title, excerpt, meta_json = rows[note_id]
+            metadata = json.loads(meta_json)
+            if not isinstance(metadata, dict):
+                raise IndexUnavailable("检索索引的笔记元数据无效")
+            yield {
+                "relative": rel, "modified": modified, "title": title,
+                "excerpt": excerpt, "metadata": metadata, "score": score,
+            }
+
+
+def query_candidate_batches(
+    db_path: Path,
+    fts5: bool,
+    *,
+    parsed_query: dict[str, Any],
+    prefixes: tuple[str, str, str, str],
+    directories: Iterable[str] | None = None,
+    project_lower: str = "",
+    resolved_project_path: str | None = None,
+    memory_type: str = "",
+    include_inactive: bool = False,
+    include_sessions: bool = False,
+    candidate_limit: int | None = None,
+    max_batches: int = MAX_CANDIDATE_BATCHES,
+    page_size: int = 8,
+    vault: Path | None = None,
+) -> Iterator[Iterator[dict[str, Any]]]:
+    """Yield per-batch candidate iterators while keeping the read connection open."""
+    effective_limit = _effective_candidate_limit(candidate_limit)
+    has_query = bool(parsed_query["raw"])
+    with _read_index(db_path) as conn:
+        _verify_owner(conn, vault)
+        assert conn is not None
+        conn.create_function("akb_casefold", 1, str.casefold, deterministic=True)
+        filter_sql, params = _candidate_filters(
+            directories, project_lower, resolved_project_path, memory_type,
+            include_inactive, include_sessions, has_query,
+        )
+        for batch_idx, ranked_batch in enumerate(_rank_candidate_batches(
+            conn, fts5, parsed_query, prefixes, project_lower,
+            filter_sql, params, effective_limit, page_size, max_batches=max_batches,
+        )):
+            hydrate_page = max(page_size, 64) if (has_query and batch_idx >= 1) else page_size
+            yield _hydrate_ranked_batch(conn, ranked_batch, hydrate_page)
 
 
 def query_candidates(
@@ -1119,42 +1288,22 @@ def query_candidates(
     memory_type: str = "",
     include_inactive: bool = False,
     include_sessions: bool = False,
-    candidate_limit: int = 2000,
+    candidate_limit: int | None = None,
+    max_batches: int = MAX_CANDIDATE_BATCHES,
     page_size: int = 8,
     vault: Path | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Rank lightweight rows, loading excerpts and full metadata only in result pages."""
-    with _read_index(db_path) as conn:
-        _verify_owner(conn, vault)
-        assert conn is not None
-        conn.create_function("akb_casefold", 1, str.casefold, deterministic=True)
-        filter_sql, params = _candidate_filters(
-            directories, project_lower, resolved_project_path, memory_type,
-            include_inactive, include_sessions, bool(parsed_query["raw"]),
-        )
-        ranked = _rank_candidate_ids(
-            conn, fts5, parsed_query, prefixes, project_lower,
-            filter_sql, params, max(1, candidate_limit), page_size,
-        )
-        while batch := list(islice(ranked, page_size)):
-            placeholders = ",".join("?" for _ in batch)
-            rows = {
-                note_id: (rel, modified, title, excerpt, meta_json)
-                for note_id, rel, modified, title, excerpt, meta_json in conn.execute(
-                    f"""SELECT id, relative, modified, title, excerpt, metadata_json
-                        FROM notes WHERE id IN ({placeholders})""",
-                    [note_id for note_id, _ in batch],
-                )
-            }
-            for note_id, score in batch:
-                rel, modified, title, excerpt, meta_json = rows[note_id]
-                metadata = json.loads(meta_json)
-                if not isinstance(metadata, dict):
-                    raise IndexUnavailable("检索索引的笔记元数据无效")
-                yield {
-                    "relative": rel, "modified": modified, "title": title,
-                    "excerpt": excerpt, "metadata": metadata, "score": score,
-                }
+    with closing(query_candidate_batches(
+        db_path, fts5,
+        parsed_query=parsed_query, prefixes=prefixes, directories=directories,
+        project_lower=project_lower, resolved_project_path=resolved_project_path,
+        memory_type=memory_type, include_inactive=include_inactive,
+        include_sessions=include_sessions, candidate_limit=candidate_limit,
+        max_batches=max_batches, page_size=page_size, vault=vault,
+    )) as batches:
+        for batch in batches:
+            yield from batch
 
 
 def _verify_owner(conn: sqlite3.Connection | None, vault: Path | None) -> None:

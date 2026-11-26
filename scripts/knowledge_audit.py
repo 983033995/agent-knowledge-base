@@ -19,11 +19,16 @@ import memory_sync
 
 
 INACTIVE_STATUSES = {"superseded", "revoked", "conflict", "ignored", "pending"}
-FIXTURE_TYPES = {"validation", "test-fixture", "test_fixture"}
+TEST_FIXTURE_TYPES = {"test-fixture", "test_fixture"}
+FIXTURE_TYPES = {"validation", *TEST_FIXTURE_TYPES}
 CONTEXT_FIELDS = ("project", "project_path", "project_key", "scope")
 EMPTY_FIELD = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*|[-*]\s*)?(适用条件|验证方式)\s*[：:]?\s*$"
 )
+
+
+def _canonical_memory_type(value: Any) -> str:
+    return akb.search_index.normalize_type_token(value)
 
 
 def _source_lineage(
@@ -91,14 +96,19 @@ def _source_lineage(
         return "stale_source_content", True, True
     if any(str(output_metadata.get(key) or "") != str(source_metadata.get(key) or "") for key in CONTEXT_FIELDS):
         return "stale_source_scope", True, True
+    if not akb.search_index.memory_type_lineage_matches(
+        output_metadata.get("memory_type"),
+        source_metadata.get("memory_type"),
+    ):
+        return "stale_source_memory_type", True, True
     return "current", True, True
 
 
 def _note_kind(relative: str, metadata: dict[str, Any], knowledge_prefix: str, patterns_prefix: str, decisions_prefix: str) -> str:
     if patterns_prefix and (relative == patterns_prefix.rstrip("/") or relative.startswith(patterns_prefix)):
         return "pattern"
-    note_type = str(metadata.get("type") or "").casefold()
-    if note_type in {"decision", "decision-record", "decision_record"} and decisions_prefix and (relative == decisions_prefix.rstrip("/") or relative.startswith(decisions_prefix)):
+    note_type = _canonical_memory_type(metadata.get("type"))
+    if note_type in {"decision", "decision-record"} and decisions_prefix and (relative == decisions_prefix.rstrip("/") or relative.startswith(decisions_prefix)):
         return "decision"
     if knowledge_prefix and (relative == knowledge_prefix.rstrip("/") or relative.startswith(knowledge_prefix)):
         return "knowledge"
@@ -158,13 +168,18 @@ def audit_report() -> dict[str, Any]:
             relative = path.relative_to(vault).as_posix()
             status = str(metadata.get("status") or "active")
             note_type = str(metadata.get("type") or "<missing>")
+            norm_note_type = _canonical_memory_type(metadata.get("type"))
+            norm_memory_type = _canonical_memory_type(metadata.get("memory_type"))
             model = str(metadata.get("model") or metadata.get("distiller_model") or "<missing>")
             scope = str(metadata.get("scope") or "<missing>")
             evidence = str(metadata.get("evidence_level") or "<missing>")
             generated = metadata.get("source") == "gemini-distiller" or metadata.get("managed_by") == "akb-distiller"
             inactive = status in INACTIVE_STATUSES
-            fixture = note_type.casefold() in FIXTURE_TYPES
-            session_evidence = note_type == "session-evidence"
+            fixture = (
+                norm_note_type in akb.search_index.CANONICAL_FIXTURE_TYPES
+                or norm_memory_type in akb.search_index.CANONICAL_FIXTURE_TYPES
+            )
+            session_evidence = norm_note_type == "session-evidence"
             sync_managed = metadata.get("managed_by") == "akb-sync"
 
             counts["notes_scanned"] += 1
