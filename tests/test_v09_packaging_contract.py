@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -296,6 +297,59 @@ class PackagingConfigTests(unittest.TestCase):
         if leftovers is None:
             self.skipTest("FileList 不可用")
         self.assertEqual(leftovers, [])
+
+    def test_recursive_include_glob_directory_pattern_reintroduces_directory(self) -> None:
+        self.write_pyproject()
+        self.make_private_vault()
+        (self.root / "vault" / "notes.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nrecursive-include v* *.json\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "vault"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_include_wildcard_reintroduces_private_config_files(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "exclude config.json distiller.json\ninclude *.json\n", encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "config.json"):
+            check_distribution.check_packaging_config(self.root)
+
+    def test_filelist_replay_uses_real_private_paths(self) -> None:
+        self.write_pyproject()
+        self.make_private_vault()
+        (self.root / "vault" / "notes.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "prune vault\nrecursive-include v* *.json\n", encoding="utf-8",
+        )
+        leftovers = check_distribution._filelist_leftovers(self.root)
+        if leftovers is None:
+            self.skipTest("FileList 不可用")
+        self.assertIn("vault/notes.json", leftovers)
+
+    def test_fallback_state_replay_blocks_wildcards_without_filelist(self) -> None:
+        cases = (
+            ("recursive-include v* *.json", {"vault/notes.json": "{}\n"}),
+            ("include *.json", {"config.json": "{}\n", "distiller.json": "{}\n"}),
+        )
+        for rule, files in cases:
+            with self.subTest(rule=rule), patch.object(
+                check_distribution, "_filelist_leftovers", lambda root=None: None,
+            ):
+                self.write_pyproject()
+                for relative, body in files.items():
+                    path = self.root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(body, encoding="utf-8")
+                (self.root / "MANIFEST.in").write_text(
+                    "prune vault\nexclude config.json distiller.json\n" + rule + "\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    check_distribution.check_packaging_config(self.root)
 
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))

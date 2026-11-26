@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import io
+import os
 from pathlib import Path
 import re
 import tarfile
@@ -85,6 +87,13 @@ MANIFEST_EXCLUDED_DIRECTORIES = (
 SCAN_CHUNK_BYTES = 1024 * 1024
 SCAN_OVERLAP_BYTES = 4096
 
+# Upper bound when enumerating real files inside private directories.
+PRIVATE_SCAN_LIMIT = 5000
+
+
+def _has_wildcard(value: str) -> bool:
+    return any(token in value for token in ("*", "?", "["))
+
 
 def _unique_match(pattern: str, text: str, label: str) -> str:
     found = list(re.finditer(pattern, text))
@@ -163,12 +172,19 @@ def _manifest_lines(root: Path) -> "list":
     return lines
 
 
+def _normalize_template_path(value: str) -> str:
+    return value.replace("\\", "/").strip().strip("/")
+
+
 def _targets_directory(excluded: str, target: str) -> bool:
     """True when ``target`` would pull content back under ``excluded``."""
-    normalized = target.replace("\\", "/").strip().strip("/")
+    normalized = _normalize_template_path(target)
     if normalized in ("", ".", "*", "./*"):
         return True
-    root = normalized.split("/", 1)[0].rstrip("*")
+    head = normalized.split("/", 1)[0]
+    if fnmatch.fnmatchcase(excluded, normalized) or fnmatch.fnmatchcase(excluded, head):
+        return True
+    root = head.rstrip("*")
     if not root or root == ".":
         return True
     return (
@@ -179,56 +195,101 @@ def _targets_directory(excluded: str, target: str) -> bool:
     )
 
 
+def _private_candidates(root: Path = ROOT) -> "list":
+    """Read-only list of real and representative private paths under ``root``."""
+    root = Path(root)
+    candidates = set()
+    for name in MANIFEST_EXCLUDED_DIRECTORIES:
+        for synthetic in ("note.md", "notes.json", "state.sqlite3", "queue.lock", "inner/page.md"):
+            candidates.add(name + "/" + synthetic)
+        base = root / name
+        if not base.is_dir():
+            continue
+        count = 0
+        for directory, subdirectories, filenames in os.walk(str(base), followlinks=False):
+            subdirectories.sort()
+            for filename in sorted(filenames):
+                try:
+                    relative = Path(directory, filename).relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                candidates.add(relative)
+                count += 1
+                if count >= PRIVATE_SCAN_LIMIT:
+                    break
+            if count >= PRIVATE_SCAN_LIMIT:
+                break
+    for name in sorted(FORBIDDEN_NAMES):
+        candidates.add(name)
+    return sorted(candidates)
+
+
 def _manifest_rules(root: Path = ROOT) -> "tuple":
     """Replay MANIFEST.in in order and report directories still excluded.
 
     Commands apply sequentially: ``prune`` or ``recursive-exclude <dir> *``
-    excludes a directory, while any later ``graft``, ``include <dir>/...``,
-    ``recursive-include <dir> <pattern>`` or ``global-include`` can add content
-    back and marks the directory as re-included. ``exclude vault`` only removes
-    the entry named ``vault`` and never covers ``vault/note.md``.
+    excludes a directory. Any later ``graft``, ``include``, ``global-include``
+    or ``recursive-include`` whose pattern can pull back a private path marks
+    the directory as re-included. ``exclude vault`` only removes the entry
+    named ``vault`` and never covers ``vault/note.md``.
     """
+    root = Path(root)
+    candidates = _private_candidates(root)
     dir_state = {}
     file_state = {}
+
+    def _mark_files(pattern: str) -> None:
+        normalized = _normalize_template_path(pattern)
+        if normalized in ("", ".", "./*"):
+            for name in list(file_state):
+                file_state[name] = "included"
+            for name in list(dir_state):
+                dir_state[name] = "reintroduced"
+            return
+        for name in list(file_state):
+            if fnmatch.fnmatchcase(name, normalized):
+                file_state[name] = "included"
+        for candidate in candidates:
+            base = candidate.rsplit("/", 1)[-1]
+            if not (fnmatch.fnmatchcase(candidate, normalized) or fnmatch.fnmatchcase(base, normalized)):
+                continue
+            for name in list(dir_state):
+                if candidate.startswith(name + "/"):
+                    dir_state[name] = "reintroduced"
 
     def _include(target: str) -> None:
         for name in list(dir_state):
             if _targets_directory(name, target):
                 dir_state[name] = "reintroduced"
-        normalized = target.replace("\\", "/").strip().strip("/")
-        if normalized in ("", ".", "*", "./*"):
-            for name in list(file_state):
-                file_state[name] = "included"
+        _mark_files(target)
 
     for line in _manifest_lines(root):
         tokens = [token.strip("'\"") for token in line.split()]
         command = tokens[0].casefold()
         arguments = tokens[1:]
         if command == "prune" and arguments:
-            name = arguments[0].replace("\\", "/").rstrip("/")
-            dir_state[name] = "excluded"
-        elif command in {"recursive-exclude", "global-exclude"}:
+            dir_state[_normalize_template_path(arguments[0])] = "excluded"
+        elif command == "recursive-exclude":
             if len(arguments) > 1 and "*" in arguments[1:]:
-                dir_state[arguments[0].replace("\\", "/").rstrip("/")] = "excluded"
-            elif command == "global-exclude":
-                for argument in arguments:
-                    file_state[argument] = "excluded"
+                dir_state[_normalize_template_path(arguments[0])] = "excluded"
+        elif command == "global-exclude":
+            for argument in arguments:
+                file_state[_normalize_template_path(argument)] = "excluded"
         elif command == "global-include":
             _include("*")
-        elif command in {"recursive-include"} and arguments:
+        elif command == "recursive-include" and arguments:
             _include(arguments[0])
         elif command == "graft" and arguments:
             _include(arguments[0])
         elif command == "exclude":
             for argument in arguments:
-                file_state[argument.rstrip("/")] = "excluded"
+                file_state[_normalize_template_path(argument)] = "excluded"
         elif command == "include":
             for argument in arguments:
-                target = argument.rstrip("/")
-                if "/" in target or target in dir_state or "*" in target:
-                    _include(target)
+                if "/" in argument or argument in dir_state or _has_wildcard(argument):
+                    _include(argument)
                 else:
-                    file_state[target] = "included"
+                    file_state[_normalize_template_path(argument)] = "included"
 
     directories = {name for name, state in dir_state.items() if state == "excluded"}
     reintroduced = {name for name, state in dir_state.items() if state == "reintroduced"}
@@ -236,20 +297,11 @@ def _manifest_rules(root: Path = ROOT) -> "tuple":
     return directories, files, reintroduced
 
 
-def _synthetic_manifest_files(root: Path) -> "list":
-    names = ["README.md", "pyproject.toml"]
-    for name in MANIFEST_EXCLUDED_DIRECTORIES:
-        if (Path(root) / name).exists():
-            names.extend([name + "/note.md", name + "/inner/page.md"])
-    for name in sorted(FORBIDDEN_NAMES):
-        if (Path(root) / name).is_file():
-            names.append(name)
-    return names
-
-
 def _filelist_leftovers(root: Path = ROOT) -> "object":
     """Replay MANIFEST.in through FileList in memory; return re-included entries.
 
+    ``allfiles`` contains every real private path under ``root`` plus synthetic
+    multi-extension samples, so wildcard rules cannot hide a re-inclusion.
     Returns ``None`` when neither distutils nor setuptools provides FileList.
     """
     filelist_class = None
@@ -268,8 +320,10 @@ def _filelist_leftovers(root: Path = ROOT) -> "object":
     private_prefixes = tuple(name + "/" for name in MANIFEST_EXCLUDED_DIRECTORIES) + tuple(
         sorted(FORBIDDEN_NAMES)
     )
+    allfiles = set(_private_candidates(root))
+    allfiles.update({"README.md", "pyproject.toml"})
     filelist = filelist_class()
-    filelist.allfiles = _synthetic_manifest_files(root)
+    filelist.allfiles = sorted(allfiles)
     filelist.files = []
     sink = io.StringIO()
     with contextlib.redirect_stderr(sink):
