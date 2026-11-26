@@ -19,8 +19,25 @@ import memory_sync
 
 
 INACTIVE_STATUSES = {"superseded", "revoked", "conflict", "ignored", "pending"}
+# Statuses that are out of service for the new read-only metrics. This is wider
+# than INACTIVE_STATUSES so archived/deleted notes are not reported as actionable,
+# without changing the historical inactive counters above.
+STOPPED_STATUSES = INACTIVE_STATUSES | {"inactive", "retracted", "archived", "deleted"}
 TEST_FIXTURE_TYPES = {"test-fixture", "test_fixture"}
 FIXTURE_TYPES = {"validation", *TEST_FIXTURE_TYPES}
+EXPIRED_SAMPLE_LIMIT = 20
+CONSOLIDATION_GROUP_LIMIT = 25
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_FRACTION = re.compile(r"[.,](\d+)(?=[+-]|Z$|$)", re.IGNORECASE)
+_ISO_SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
+_UNC_PATH = re.compile(r"^[/\\]{2}")
+_CONSOLIDATION_PRIORITY = {
+    "project-topic": 0,
+    "project-title": 1,
+    "topic": 2,
+    "title": 3,
+}
 CONTEXT_FIELDS = ("project", "project_path", "project_key", "scope")
 EMPTY_FIELD = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*|[-*]\s*)?(适用条件|验证方式)\s*[：:]?\s*$"
@@ -104,6 +121,257 @@ def _source_lineage(
     return "current", True, True
 
 
+def _normalize_iso_datetime(text: str) -> str:
+    """Make one-digit fractions and ``+HHMM`` offsets parseable on Python 3.9."""
+    if "T" not in text and " " in text:
+        text = text.replace(" ", "T", 1)
+    if len(text) <= 10:
+        return text
+    body, suffix = text[:10], text[10:]
+    suffix = _ISO_SHORT_OFFSET.sub(
+        lambda part: part.group(1) + ":" + (part.group(2) or "00"),
+        suffix,
+    )
+    suffix = _ISO_FRACTION.sub(lambda part: "." + part.group(1)[:6].ljust(6, "0"), suffix)
+    if suffix.endswith(("Z", "z")):
+        suffix = suffix[:-1] + "+00:00"
+    return body + suffix
+
+
+def _valid_to_is_expired_local(value: Any, now: dt.datetime) -> bool:
+    if isinstance(value, bool) or value is None or not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text.lower() in {"null", "none", "false"}:
+        return False
+    try:
+        if _DATE_ONLY.fullmatch(text):
+            return now.date() > dt.date.fromisoformat(text)
+        parsed = dt.datetime.fromisoformat(_normalize_iso_datetime(text))
+        current = now if parsed.tzinfo is not None else now.replace(tzinfo=None)
+        return current > parsed
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def _expiry_now() -> dt.datetime:
+    """Local clock used by recall for date-only ``valid_to`` boundaries."""
+    return dt.datetime.now().astimezone()
+
+
+def valid_to_is_expired(value: Any, now: dt.datetime) -> bool:
+    """Return whether ``valid_to`` is strictly past.
+
+    Date-only values stay valid through the end of ``now``'s calendar day, so
+    callers pass the same local ``datetime.now().astimezone()`` clock recall
+    uses. Datetimes compare as instants. When the recall index exposes
+    ``note_is_expired``, that implementation is authoritative; otherwise the
+    local parser accepts Python 3.9 forms such as ``.1Z`` and ``+0800`` and
+    swallows overflow.
+    """
+    checker = getattr(getattr(akb, "search_index", None), "note_is_expired", None)
+    if callable(checker):
+        try:
+            return bool(checker(value, now))
+        except (ValueError, OverflowError, OSError, TypeError):
+            return False
+    return _valid_to_is_expired_local(value, now)
+
+
+def _path_digest(text: str) -> str:
+    return "path:" + hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _is_absolute_path_token(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _WINDOWS_DRIVE.match(stripped) or _UNC_PATH.match(stripped):
+        return True
+    return stripped.startswith("/") or stripped.startswith("\\")
+
+
+def _project_is_path(text: str) -> bool:
+    if _is_absolute_path_token(text):
+        return True
+    return "/" in text or "\\" in text
+
+
+def _public_project(value: str) -> str:
+    if not value:
+        return ""
+    if _project_is_path(value):
+        return _path_digest(value)
+    return value
+
+
+def _valid_to_text(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    text = str(value).strip()[:64]
+    if _is_absolute_path_token(text) or _project_is_path(text):
+        return _path_digest(text)
+    return text
+
+
+def normalize_consolidation_label(value: Any) -> str:
+    """Casefold, flatten punctuation, and collapse whitespace."""
+    if isinstance(value, bool) or value is None:
+        return ""
+    text = str(value).strip().casefold().replace("_", " ")
+    text = re.sub(r"[^\w\s]+", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def consolidation_fingerprint(match: str, normalized_key: str) -> str:
+    payload = match + "\n" + normalized_key
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _project_key(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    return str(value).strip().casefold()
+
+
+def _label_values(value: Any) -> list[str]:
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        values = []
+        for item in value:
+            if isinstance(item, (bool, dict, list, tuple)) or item is None:
+                continue
+            values.append(str(item))
+        return values
+    return []
+
+
+def _topic_labels(metadata: dict[str, Any]) -> list[str]:
+    raw_values: list[str] = []
+    for key in ("topic", "subject", "theme", "topics"):
+        raw_values.extend(_label_values(metadata.get(key)))
+    labels: list[str] = []
+    for value in raw_values:
+        label = normalize_consolidation_label(value)
+        if label and label not in labels:
+            labels.append(label)
+    labels.sort()
+    return labels
+
+
+def _source_token(value: str, vault: Path) -> str:
+    raw = value.strip()
+    if raw.lower().startswith("file:"):
+        return _path_digest(raw)
+    if _WINDOWS_DRIVE.match(raw) or _UNC_PATH.match(raw):
+        return _path_digest(raw)
+    text = raw.replace("\\", "/")
+    path = Path(text).expanduser()
+    if not path.is_absolute() and not text.startswith("/"):
+        return text.casefold()
+    try:
+        relative = path.resolve().relative_to(vault.resolve())
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return _path_digest(raw)
+    return relative.as_posix().casefold()
+
+
+def _provenance(metadata: dict[str, Any], relative: str, vault: Path) -> str:
+    session = metadata.get("source_session")
+    if isinstance(session, str) and session.strip():
+        return "session:" + _source_token(session, vault)
+    for key, prefix in (
+        ("source", "source"),
+        ("origin", "origin"),
+        ("extracted_by", "extracted"),
+        ("managed_by", "managed"),
+    ):
+        raw = metadata.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return prefix + ":" + _source_token(raw, vault)
+    return "file:" + relative.casefold()
+
+
+def _consolidation_signatures(record: dict[str, Any]) -> list[tuple[str, str]]:
+    signatures: list[tuple[str, str]] = []
+    title = str(record.get("title") or "")
+    project = str(record.get("project") or "")
+    topics = record.get("topics") if isinstance(record.get("topics"), list) else []
+    if project and title:
+        signatures.append(("project-title", project + "\n" + title))
+    for topic in topics:
+        topic_text = str(topic or "")
+        if not topic_text:
+            continue
+        if project:
+            signatures.append(("project-topic", project + "\n" + topic_text))
+        signatures.append(("topic", topic_text))
+    if title:
+        signatures.append(("title", title))
+    return signatures
+
+
+def cross_source_groups(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Group active notes that share a project/topic/title across sources.
+
+    Raw titles are omitted. Groups need at least two files and two provenance
+    values, are deterministically ordered, and are truncated to the top 25.
+    """
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        for match, key in _consolidation_signatures(record):
+            buckets[(match, key)].append(record)
+
+    grouped: list[dict[str, Any]] = []
+    for (match, key), members in buckets.items():
+        files = sorted({str(item.get("relative") or "") for item in members if item.get("relative")})
+        sources = sorted({str(item.get("provenance") or "") for item in members if item.get("provenance")})
+        if len(files) < 2 or len(sources) < 2:
+            continue
+        project_values = {str(item.get("project") or "") for item in members}
+        shared_project = next(iter(project_values)) if len(project_values) == 1 else ""
+        safe_members = [_path_digest(item) if _is_absolute_path_token(item) else item for item in files]
+        safe_sources = [_path_digest(item) if _is_absolute_path_token(item) else item for item in sources]
+        grouped.append({
+            "match": match,
+            "key_fingerprint": consolidation_fingerprint(match, key),
+            "members": safe_members,
+            "sources": safe_sources,
+            "file_count": len(files),
+            "source_count": len(sources),
+            "project": _public_project(shared_project),
+        })
+
+    best: dict[tuple[str, ...], dict[str, Any]] = {}
+    for group in grouped:
+        member_key = tuple(group["members"])
+        previous = best.get(member_key)
+        if previous is None:
+            best[member_key] = group
+            continue
+        rank = _CONSOLIDATION_PRIORITY.get(str(group["match"]), 9)
+        previous_rank = _CONSOLIDATION_PRIORITY.get(str(previous["match"]), 9)
+        if rank < previous_rank or (
+            rank == previous_rank and group["key_fingerprint"] < previous["key_fingerprint"]
+        ):
+            best[member_key] = group
+
+    ordered = sorted(
+        best.values(),
+        key=lambda group: (
+            -int(group["source_count"]),
+            -int(group["file_count"]),
+            _CONSOLIDATION_PRIORITY.get(str(group["match"]), 9),
+            str(group["key_fingerprint"]),
+            tuple(group["members"]),
+        ),
+    )
+    return ordered[:CONSOLIDATION_GROUP_LIMIT], len(ordered)
+
+
 def _note_kind(relative: str, metadata: dict[str, Any], knowledge_prefix: str, patterns_prefix: str, decisions_prefix: str) -> str:
     if patterns_prefix and (relative == patterns_prefix.rstrip("/") or relative.startswith(patterns_prefix)):
         return "pattern"
@@ -118,6 +386,7 @@ def _note_kind(relative: str, metadata: dict[str, Any], knowledge_prefix: str, p
 def audit_report() -> dict[str, Any]:
     """Scan current search-scope Markdown once; never create or alter local state."""
     observed = dt.datetime.now(dt.timezone.utc)
+    expiry_now = _expiry_now()
     try:
         vault = akb.vault_path()
         if not vault.is_dir():
@@ -144,6 +413,12 @@ def audit_report() -> dict[str, Any]:
 
     source_cache: dict[Path, tuple[dict[str, Any], str] | str] = {}
     published_notes: set[str] | None = None
+    expired_records: list[dict[str, str]] = []
+    consolidation_records: list[dict[str, Any]] = []
+    try:
+        resolved_vault = vault.resolve()
+    except (OSError, RuntimeError):
+        resolved_vault = vault
 
     status_counts: Counter[str] = Counter()
     type_counts: Counter[str] = Counter()
@@ -220,8 +495,13 @@ def audit_report() -> dict[str, Any]:
             else:
                 sync_published = True
 
+            note_expired = (
+                status not in STOPPED_STATUSES
+                and valid_to_is_expired(metadata.get("valid_to"), expiry_now)
+            )
             default_visible = (
                 not inactive
+                and not note_expired
                 and not session_evidence
                 and not fixture
                 and sync_published
@@ -244,6 +524,19 @@ def audit_report() -> dict[str, Any]:
             title = akb.note_title(path, metadata).casefold()
             body_hash = hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
             title_groups[title].append((kind, status, body_hash, generated))
+            if note_expired:
+                expired_records.append({
+                    "path": relative,
+                    "valid_to": _valid_to_text(metadata.get("valid_to")),
+                })
+            elif status not in STOPPED_STATUSES:
+                consolidation_records.append({
+                    "relative": relative,
+                    "title": normalize_consolidation_label(title),
+                    "topics": _topic_labels(metadata),
+                    "project": _project_key(metadata.get("project")),
+                    "provenance": _provenance(metadata, relative, resolved_vault),
+                })
 
         collision_counts: Counter[str] = Counter(
             {
@@ -272,6 +565,8 @@ def audit_report() -> dict[str, Any]:
             errors["note_read_errors"] += unreadable_notes
         if uncertain_sync_visibility:
             errors["sync_visibility_unavailable"] += 1
+        expired_records.sort(key=lambda item: (item["path"], item["valid_to"]))
+        groups, group_count = cross_source_groups(consolidation_records)
         return {
             "status": "partial" if errors else "ok",
             "observed_at": observed.isoformat(timespec="seconds"),
@@ -304,6 +599,14 @@ def audit_report() -> dict[str, Any]:
             "note_types": dict(sorted(type_counts.items())),
             "empty_maintenance_fields": dict(sorted(empty_maintenance_fields.items())),
             "title_collisions": dict(collision_counts),
+            "expired_by_valid_to": {
+                "count": len(expired_records),
+                "sample": expired_records[:EXPIRED_SAMPLE_LIMIT],
+            },
+            "consolidation_candidates": {
+                "group_count": group_count,
+                "cross_source_groups": groups,
+            },
             "issues": dict(sorted(errors.items())),
         }
     except (OSError, ValueError, UnicodeError, RuntimeError, TypeError, sqlite3.Error):

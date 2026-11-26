@@ -8,8 +8,10 @@ regression signal, not a claim about production relevance.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
+import re
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -212,6 +214,34 @@ NO_ANSWER_QUERIES = (
     "迁移项目气象模型",
 )
 
+# Opaque markers. They intentionally avoid English words and the synthetic
+# corpus tokens so these notes do not displace the existing ranked queries.
+EXPIRED_VALID_TO_TOKEN = "qqw91827391"
+CURRENT_VALID_TO_TOKEN = "qqw91827492"
+TODAY_VALID_TO_TOKEN = "qqw91827693"
+CONTINUATION_TOKEN = "qqw91827594"
+FILL_PROJECT_TOKEN = "qqw91828095"
+FULL_PROJECT_TOKENS = ("qqw91828196", "qqw91828297", "qqw91828398")
+OVERVIEW_FILL_TOKEN = "qqw91828001"
+PINNED_FILL_TOKEN = "qqw91828002"
+PLAIN_USER_TOKEN = "qqw91828003"
+PINNED_FALSE_TOKEN = "qqw91828004"
+SESSION_OTHER_TOKEN = "qqw91827595"
+FULL_PROJECT = "/918281/96"
+SPARSE_PROJECT = "/918280/95"
+CONTINUATION_PROJECT = "/918275/94"
+OVERVIEW_EXCERPT_LIMIT = 900
+FILLER_BODY = "9" * 1000
+
+
+def _stable_valid_to_dates() -> dict[str, str]:
+    """Dates that stay on the same side of expiry for both UTC and local clocks."""
+    utc_today = dt.datetime.now(dt.timezone.utc).date()
+    local_today = dt.datetime.now().astimezone().date()
+    expired_day = min(utc_today, local_today) - dt.timedelta(days=2)
+    valid_day = max(utc_today, local_today)
+    return {"expired": expired_day.isoformat(), "valid": valid_day.isoformat()}
+
 
 def benchmark_cases() -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
@@ -239,6 +269,62 @@ def benchmark_cases() -> list[dict[str, Any]]:
         {"query": "akb-benchmark-fixture-unique-74628", "expected": "validation-fixture", "kind": "fixture-opt-in", "split": "holdout", "memory_type": "validation"},
         {"query": "akb-benchmark-fixture-unique-74628", "expected": None, "kind": "fixture", "split": "holdout", "include_inactive": True},
         {"query": "qzxvplmnr zzqmxvk xyzzqw", "expected": None, "kind": "no-answer", "split": "holdout", "project": "/unknown/repo"},
+        {
+            "query": EXPIRED_VALID_TO_TOKEN,
+            "expected": None,
+            "unfiltered_expected": "expired-valid-to",
+            "kind": "expired_valid_to",
+            "split": "holdout",
+            "capability": "valid_to_filter",
+        },
+        {
+            "query": CURRENT_VALID_TO_TOKEN,
+            "expected": "current-valid-to",
+            "kind": "expired_valid_to",
+            "split": "holdout",
+        },
+        {
+            "query": TODAY_VALID_TO_TOKEN,
+            "expected": "today-valid-to",
+            "kind": "expired_valid_to",
+            "split": "holdout",
+        },
+        {
+            "query": EXPIRED_VALID_TO_TOKEN,
+            "expected": "expired-valid-to",
+            "kind": "expired_valid_to",
+            "split": "holdout",
+            "include_inactive": True,
+        },
+        {
+            "query": "",
+            "expected": "full-project-a",
+            "kind": "candidate_continuation",
+            "split": "holdout",
+            "mode": "project_not_displaced",
+            "project": FULL_PROJECT,
+            "channel": "recall",
+        },
+        {
+            "query": "",
+            "expected": "fill-project",
+            "kind": "candidate_continuation",
+            "split": "holdout",
+            "mode": "overview_fill",
+            "project": SPARSE_PROJECT,
+            "channel": "recall",
+            "capability": "user_overview_fill",
+        },
+        {
+            "query": CONTINUATION_TOKEN,
+            "expected": "session-keep",
+            "kind": "candidate_continuation",
+            "split": "holdout",
+            "mode": "source_session",
+            "project": CONTINUATION_PROJECT,
+            "channel": "recall",
+            "capability": "source_session_dedupe",
+        },
     ))
     return cases
 
@@ -271,6 +357,65 @@ def _write_corpus(vault: Path) -> dict[str, Path]:
         {"title": "隔离验收夹具", "type": "validation"},
         "akb-benchmark-fixture-unique-74628",
     )
+    dates = _stable_valid_to_dates()
+    paths["expired-valid-to"] = akb.write_note(
+        akb.knowledge_directory(), "91827391.md",
+        {"title": EXPIRED_VALID_TO_TOKEN, "type": "knowledge", "status": "active", "scope": "user",
+         "valid_to": dates["expired"]},
+        EXPIRED_VALID_TO_TOKEN,
+    )
+    paths["current-valid-to"] = akb.write_note(
+        akb.knowledge_directory(), "91827492.md",
+        {"title": CURRENT_VALID_TO_TOKEN, "type": "knowledge", "status": "active", "scope": "user",
+         "valid_to": "2999-08-07T06:05:04+00:00"},
+        CURRENT_VALID_TO_TOKEN,
+    )
+    paths["today-valid-to"] = akb.write_note(
+        akb.knowledge_directory(), "91827693.md",
+        {"title": TODAY_VALID_TO_TOKEN, "type": "knowledge", "status": "active", "scope": "user",
+         "valid_to": dates["valid"]},
+        TODAY_VALID_TO_TOKEN,
+    )
+    for identity, token, project_path in (
+        ("full-project-a", FULL_PROJECT_TOKENS[0], FULL_PROJECT),
+        ("full-project-b", FULL_PROJECT_TOKENS[1], FULL_PROJECT),
+        ("full-project-c", FULL_PROJECT_TOKENS[2], FULL_PROJECT),
+        ("fill-project", FILL_PROJECT_TOKEN, SPARSE_PROJECT),
+    ):
+        paths[identity] = akb.write_note(
+            akb.knowledge_directory(), f"{token}.md",
+            {"title": token, "type": "knowledge", "status": "active", "scope": "project",
+             "project": token, "project_path": project_path},
+            token,
+        )
+    for identity, token, extra in (
+        ("fill-overview", OVERVIEW_FILL_TOKEN, {"context_role": "user-overview"}),
+        ("fill-pinned", PINNED_FILL_TOKEN, {"pinned": True}),
+        ("fill-plain-user", PLAIN_USER_TOKEN, {}),
+        ("fill-pinned-false", PINNED_FALSE_TOKEN, {"pinned": False}),
+    ):
+        metadata = {"title": token, "type": "knowledge", "status": "active", "scope": "user"}
+        metadata.update(extra)
+        body = FILLER_BODY if identity in {"fill-overview", "fill-pinned"} else token
+        paths[identity] = akb.write_note(
+            akb.knowledge_directory(), f"{token}.md", metadata, body,
+        )
+    session_keep = "s918275/a"
+    session_other = "s918275/b"
+    for identity, filename, title, body, session_id, stamp in (
+        ("session-keep", "91827594.md", CONTINUATION_TOKEN, CONTINUATION_TOKEN, session_keep, 400),
+        ("session-keep-b", "91827594b.md", CONTINUATION_TOKEN, CONTINUATION_TOKEN, session_keep, 300),
+        ("session-keep-c", "91827594c.md", CONTINUATION_TOKEN, CONTINUATION_TOKEN, session_keep, 200),
+        ("session-other", "91827595.md", SESSION_OTHER_TOKEN, CONTINUATION_TOKEN, session_other, 100),
+    ):
+        paths[identity] = akb.write_note(
+            akb.knowledge_directory(), filename,
+            {"title": title, "type": "knowledge", "status": "active", "scope": "project",
+             "project": "91827594", "project_path": CONTINUATION_PROJECT,
+             "source_session": session_id},
+            body,
+        )
+        os.utime(paths[identity], (stamp, stamp))
     return paths
 
 
@@ -321,7 +466,53 @@ def isolated_corpus() -> Iterator[dict[str, Path]]:
                 akb._SEARCH_INDEX_MEM_KEY = None
 
 
-def _query_results(case: dict[str, Any]) -> list[dict[str, Any]]:
+def _result_ids(paths: dict[str, Path], results: list[dict[str, Any]]) -> list[str]:
+    return [next((key for key, path in paths.items() if path == row.get("path")), "") for row in results]
+
+
+def _filename_index(text: str, filename: str) -> int:
+    match = re.search(r"(?<![\w.-])" + re.escape(filename) + r"(?![\w.-])", text)
+    return match.start() if match else -1
+
+
+_RECALL_OPEN = "<akb-recalled-context>"
+_RECALL_CLOSE = "</akb-recalled-context>"
+
+
+def _strip_recall_wrapper(text: str) -> str:
+    """Drop the recall envelope so its closing tag is not part of an excerpt."""
+    start = text.find(_RECALL_OPEN)
+    end = text.rfind(_RECALL_CLOSE)
+    if start >= 0 and end > start:
+        return text[start + len(_RECALL_OPEN):end]
+    return text.replace(_RECALL_CLOSE, "")
+
+
+def _excerpt_after_filename(text: str, filename: str, index: int) -> str:
+    rest = text[index + len(filename):]
+    excerpt = rest.split("\n### ", 1)[0]
+    closing = excerpt.find(_RECALL_CLOSE)
+    if closing >= 0:
+        excerpt = excerpt[:closing]
+    return excerpt.strip()
+
+
+def _recall_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
+    import lifecycle
+
+    text = _strip_recall_wrapper(lifecycle.recall(str(case.get("project") or ""), query=str(case.get("query") or "")))
+    found = []
+    for key, path in paths.items():
+        index = _filename_index(text, path.name)
+        if index >= 0:
+            found.append((index, path, _excerpt_after_filename(text, path.name, index)))
+    found.sort(key=lambda item: (item[0], item[1].name))
+    return [{"path": path, "body": body} for _, path, body in found]
+
+
+def _query_results(case: dict[str, Any], paths: dict[str, Path]) -> list[dict[str, Any]]:
+    if case.get("channel") == "recall" or case.get("kind") == "candidate_continuation":
+        return _recall_results(case, paths)
     return akb.search_notes(
         query=case["query"],
         project=case.get("project", ""),
@@ -331,9 +522,86 @@ def _query_results(case: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _excerpt_within_fill_budget(text: str) -> bool:
+    return len(text) <= OVERVIEW_EXCERPT_LIMIT
+
+
+def retrieval_capabilities() -> dict[str, bool]:
+    """Gate strict checks on published APIs, never on the hits being measured."""
+    try:
+        version = int(getattr(search_index, "INDEX_SCHEMA_VERSION", 0))
+    except (TypeError, ValueError):
+        version = 0
+    strict = bool(
+        version >= 4
+        and hasattr(search_index, "note_is_expired")
+        and hasattr(search_index, "is_user_overview")
+    )
+    return {
+        "strict_recall": strict,
+        "valid_to_filter": strict,
+        "user_overview_fill": strict,
+        "source_session_dedupe": strict,
+    }
+
+
+def _expected_for_case(case: dict[str, Any], capabilities: dict[str, bool]) -> Any:
+    if case.get("capability") == "valid_to_filter" and not capabilities["valid_to_filter"]:
+        return case.get("unfiltered_expected", case["expected"])
+    return case["expected"]
+
+
+def _case_passed(
+    case: dict[str, Any],
+    expected: Any,
+    result_ids: list[str],
+    results: list[dict[str, Any]],
+    paths: dict[str, Path],
+    capabilities: dict[str, bool],
+) -> bool:
+    mode = case.get("mode")
+    if mode == "project_not_displaced":
+        required = ["full-project-a", "full-project-b", "full-project-c"]
+        forbidden = ["fill-overview", "fill-pinned", "fill-plain-user", "fill-pinned-false"]
+        return all(item in result_ids for item in required) and all(item not in result_ids for item in forbidden)
+    if mode == "overview_fill":
+        if result_ids[:1] != ["fill-project"]:
+            return False
+        if any(item in result_ids for item in ("fill-plain-user", "fill-pinned-false")):
+            return False
+        fillers = [item for item in ("fill-overview", "fill-pinned") if item in result_ids]
+        if not capabilities.get("strict_recall"):
+            return result_ids == ["fill-project"]
+        if len(result_ids) != 2 or result_ids[0] != "fill-project" or fillers != [result_ids[1]]:
+            return False
+        filler_id = fillers[0]
+        bodies = [
+            str(row.get("body") or "")
+            for row in results
+            if _result_ids(paths, [row]) == [filler_id]
+        ]
+        return bool(bodies) and all(body and _excerpt_within_fill_budget(body) for body in bodies)
+    if mode == "source_session":
+        keepers = [item for item in ("session-keep", "session-keep-b", "session-keep-c") if item in result_ids]
+        if "session-keep" not in keepers:
+            return False
+        if not capabilities.get("strict_recall"):
+            return len(keepers) >= 2
+        return keepers == ["session-keep"] and "session-other" in result_ids
+    if case.get("capability") == "valid_to_filter" and expected is None:
+        forbidden = case.get("unfiltered_expected")
+        if forbidden:
+            return forbidden not in result_ids
+        return not result_ids
+    if expected is not None:
+        return expected in result_ids
+    return not result_ids
+
+
 def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str, Any]:
     cases = [case for case in benchmark_cases() if split == "all" or case["split"] == split]
     cjk_patch = None if cjk_fragments else patch.object(search_index, "_DISABLE_CJK_FRAGMENTS", True)
+    capabilities = retrieval_capabilities()
     with isolated_corpus() as paths:
         if cjk_patch is not None:
             cjk_patch.start()
@@ -341,9 +609,9 @@ def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str
         try:
             outcomes = []
             for case in cases:
-                results = _query_results(case)
-                result_ids = [next((key for key, path in paths.items() if path == row["path"]), "") for row in results]
-                expected = case["expected"]
+                results = _query_results(case, paths)
+                result_ids = _result_ids(paths, results)
+                expected = _expected_for_case(case, capabilities)
                 rank = result_ids.index(expected) + 1 if expected in result_ids else None
                 outcomes.append({
                     "query": case["query"],
@@ -352,13 +620,20 @@ def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str
                     "expected": expected,
                     "top3": result_ids,
                     "rank": rank,
+                    "passed": _case_passed(case, expected, result_ids, results, paths, capabilities),
                 })
         finally:
             if cjk_patch is not None:
                 cjk_patch.stop()
 
-    answerable = [item for item in outcomes if item["expected"] is not None]
-    no_answer = [item for item in outcomes if item["expected"] is None]
+    answerable = [
+        item for item in outcomes
+        if item["expected"] is not None and item["kind"] != "expired_valid_to"
+    ]
+    no_answer = [
+        item for item in outcomes
+        if item["expected"] is None and item["kind"] != "expired_valid_to"
+    ]
     reciprocal_ranks = [1 / item["rank"] if item["rank"] else 0.0 for item in answerable]
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in outcomes:
@@ -378,21 +653,42 @@ def run_benchmark(split: str = "all", *, cjk_fragments: bool = True) -> dict[str
         "special_cases": {
             kind: {
                 "count": len(rows),
-                "pass_rate": sum(
-                    (row["rank"] is not None) if row["expected"] is not None else not row["top3"]
-                    for row in rows
-                ) / len(rows),
+                "pass_rate": sum(bool(row["passed"]) for row in rows) / len(rows),
             }
             for kind, rows in grouped.items() if kind not in {"answerable", "no-answer"}
         },
-        "failures": [item for item in outcomes if (
-            (item["rank"] is None if item["expected"] is not None else bool(item["top3"]))
-        )],
+        "capability_gates": capabilities,
+        "failures": [
+            item for item in outcomes
+            if not item["passed"] and item["kind"] != "answerable"
+        ],
+        "ranking_misses": [
+            item for item in outcomes
+            if not item["passed"] and item["kind"] == "answerable"
+        ],
         "limitations": [
             "Synthetic, hand-authored corpus and queries; this is not production relevance or user benefit.",
             "Ranking metrics use a single known relevant note per answerable query.",
+            "Answerable ranking misses stay in ranking_misses; special-case contract failures exit non-zero.",
+            *(
+                [
+                    "Strict valid_to, overview fill, and source-session checks turn on only when INDEX_SCHEMA_VERSION >= 4 and note_is_expired/is_user_overview exist.",
+                ]
+                if not capabilities.get("strict_recall")
+                else []
+            ),
         ],
     }
+
+
+def benchmark_exit_code(report: dict[str, Any]) -> int:
+    special_failed = any(
+        float(item.get("pass_rate", 0)) < 1
+        for item in report.get("special_cases", {}).values()
+    )
+    if special_failed or report.get("failures"):
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,8 +696,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", choices=("all", "train", "holdout"), default="all")
     parser.add_argument("--lexical-only", action="store_true", help="compare against token-substring retrieval without CJK fragments")
     args = parser.parse_args(argv)
-    print(json.dumps(run_benchmark(args.split, cjk_fragments=not args.lexical_only), ensure_ascii=False, indent=2))
-    return 0
+    report = run_benchmark(args.split, cjk_fragments=not args.lexical_only)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return benchmark_exit_code(report)
 
 
 if __name__ == "__main__":
