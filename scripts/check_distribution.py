@@ -161,14 +161,27 @@ def assert_root_version_matches(root: Path = ROOT) -> None:
 
 
 def _manifest_lines(root: Path) -> "list":
+    """Return logical MANIFEST.in commands with backslash continuations joined."""
     path = Path(root) / "MANIFEST.in"
     if not path.is_file():
         raise ValueError("缺少 MANIFEST.in")
     lines = []
+    pending = ""
     for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            lines.append(line)
+        physical = raw.rstrip()
+        if pending:
+            physical = pending + physical.lstrip()
+            pending = ""
+        if physical.endswith("\\"):
+            pending = physical[:-1]
+            continue
+        command = physical.split("#", 1)[0].strip()
+        if command:
+            lines.append(command)
+    if pending:
+        command = pending.split("#", 1)[0].strip()
+        if command:
+            lines.append(command)
     return lines
 
 

@@ -351,6 +351,20 @@ class PackagingConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_distribution.check_packaging_config(self.root)
 
+    def test_backslash_continuation_is_merged_before_checks(self) -> None:
+        self.write_pyproject()
+        (self.root / "config.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "distiller.json").write_text("{}\n", encoding="utf-8")
+        (self.root / "MANIFEST.in").write_text(
+            "exclude config.json distiller.json\ninclude \\\n*.json\n", encoding="utf-8",
+        )
+        self.assertEqual(check_distribution._manifest_lines(self.root), [
+            "exclude config.json distiller.json",
+            "include *.json",
+        ])
+        with self.assertRaisesRegex(ValueError, "config.json"):
+            check_distribution.check_packaging_config(self.root)
+
     def test_repository_manifest_excludes_tracked_private_state(self) -> None:
         self.assertIsNone(check_distribution.check_packaging_config(ROOT))
 
