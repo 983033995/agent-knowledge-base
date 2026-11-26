@@ -218,12 +218,14 @@ def _rotate_log_unlocked(log_path: Path, max_bytes: int) -> None:
             return
     except OSError:
         return
+    _tighten_file_permissions(log_path)
     second = log_path.with_name(log_path.name + ".2")
     first = log_path.with_name(log_path.name + ".1")
     try:
         if first.is_symlink() or second.is_symlink():
             return
         if first.exists():
+            _tighten_file_permissions(first)
             os.replace(first, second)
         os.replace(log_path, first)
     except OSError:
@@ -234,7 +236,7 @@ def _open_log_lock(lock_path: Path) -> int:
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    return os.open(str(lock_path), flags, 0o644)
+    return os.open(str(lock_path), flags, 0o600)
 
 
 def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
@@ -246,6 +248,7 @@ def _rotate_log_if_needed(log_path: Path, max_bytes: int) -> None:
             fd = _open_log_lock(lock_path)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
+                _tighten_file_permissions(log_path)
                 _rotate_log_unlocked(log_path, max_bytes)
             finally:
                 try:
@@ -271,10 +274,15 @@ def log_line(settings: dict[str, Any], message: str) -> None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 if not _log_file_is_safe(log_path):
                     return
+                _tighten_file_permissions(log_path)
                 _rotate_log_unlocked(log_path, _log_max_bytes())
                 if log_path.is_symlink():
                     return
-                with log_path.open("a", encoding="utf-8") as handle:
+                flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                log_fd = os.open(str(log_path), flags, 0o600)
+                with os.fdopen(log_fd, "w", encoding="utf-8") as handle:
                     handle.write(line)
                 _tighten_file_permissions(log_path)
             finally:
@@ -650,43 +658,99 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_WORKER_GUARD_LOCAL = threading.local()
+
+
+@contextmanager
+def _worker_lock_guard(lock_path: Path):
+    guard_path = lock_path.with_name(lock_path.name + ".guard")
+    key = str(guard_path.resolve()) if guard_path.parent.exists() else str(guard_path)
+    held = getattr(_WORKER_GUARD_LOCAL, "held", None)
+    if held is None:
+        held = set()
+        _WORKER_GUARD_LOCAL.held = held
+    if key in held:
+        yield
+        return
+    with _process_log_lock(guard_path):
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(guard_path), flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _tighten_file_permissions(guard_path)
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def acquire_worker_lock(lock_path: Path) -> bool:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     reclaim = stale_lock_reclaim_enabled()
-    for _ in range(3):
-        try:
-            descriptor = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                payload = json.dumps({"pid": os.getpid(), "started_at": iso_now()}, ensure_ascii=False)
-                os.write(descriptor, payload.encode("utf-8"))
-            finally:
-                os.close(descriptor)
-            return True
-        except FileExistsError:
-            if not reclaim:
-                return False
-            existing_pid = _lock_pid(lock_path)
-            try:
-                if existing_pid is None:
-                    # The creator may still be writing the PID after O_EXCL.
-                    if time.time() - lock_path.stat().st_mtime <= 60:
+    try:
+        if lock_path.parent.is_symlink() or lock_path.is_symlink():
+            return False
+        with _worker_lock_guard(lock_path):
+            for _ in range(3):
+                try:
+                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    descriptor = os.open(str(lock_path), flags, 0o600)
+                    try:
+                        payload = json.dumps({"pid": os.getpid(), "started_at": iso_now()}, ensure_ascii=False)
+                        os.write(descriptor, payload.encode("utf-8"))
+                    finally:
+                        os.close(descriptor)
+                    return True
+                except FileExistsError:
+                    if not reclaim:
                         return False
-                elif _pid_alive(existing_pid):
-                    return False
-                lock_path.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
+                    try:
+                        before_stat = lock_path.lstat()
+                        if stat.S_ISLNK(before_stat.st_mode):
+                            return False
+                        existing_pid = _lock_pid(lock_path)
+                        if existing_pid is None:
+                            # The creator may still be writing the PID after O_EXCL.
+                            if time.time() - before_stat.st_mtime <= 60:
+                                return False
+                        elif _pid_alive(existing_pid):
+                            return False
+                        after_stat = lock_path.lstat()
+                        if (
+                            after_stat.st_ino != before_stat.st_ino
+                            or after_stat.st_mtime_ns != before_stat.st_mtime_ns
+                            or after_stat.st_size != before_stat.st_size
+                        ):
+                            continue
+                        lock_path.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return False
+    except OSError:
+        return False
     return False
 
 
 def _release_worker_lock(lock_path: Path) -> None:
-    if _lock_pid(lock_path) == os.getpid():
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+    if not lock_path.exists() and not lock_path.is_symlink():
+        return
+    try:
+        with _worker_lock_guard(lock_path):
+            if _lock_pid(lock_path) == os.getpid():
+                lock_path.unlink()
+    except OSError:
+        pass
 
 
 def _open_worker_output(state_dir: Path):

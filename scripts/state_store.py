@@ -107,7 +107,7 @@ class StateStore:
         try:
             if path.is_symlink():
                 return
-            st = path.stat()
+            st = path.lstat()
             if not stat.S_ISREG(st.st_mode):
                 return
             if (stat.S_IMODE(st.st_mode) & 0o077) != 0 and st.st_uid == os.getuid():
@@ -128,7 +128,7 @@ class StateStore:
                 pass
             else:
                 os.close(descriptor)
-        self._ensure_private_permissions(self.db_path)
+            self._ensure_private_permissions(self.db_path)
         mode = "rw" if writable else "ro"
         connection = sqlite3.connect(self.db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=10)
         try:

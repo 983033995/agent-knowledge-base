@@ -205,6 +205,97 @@ class V09DistillerAndStoreTests(unittest.TestCase):
         self.assertFalse(lock_path.exists())
         self.assertEqual(dict(os.environ), custom_env_before)
 
+    def test_concurrent_processes_reclaim_stale_lock_exclusively(self) -> None:
+        lock_path = self.state / "history-batch" / "batch.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        dead = _dead_pid()
+        lock_path.write_text(
+            json.dumps({"pid": dead, "started_at": "2026-01-01T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+
+        contender_code = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import distiller\n"
+            "lock = Path(sys.argv[2])\n"
+            "sys.stdout.write('ready\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+            "acquired = distiller.acquire_worker_lock(lock)\n"
+            "sys.stdout.write(json.dumps({'pid': os.getpid(), 'acquired': acquired}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stdin.readline()\n"
+            "if acquired:\n"
+            "    distiller._release_worker_lock(lock)\n"
+        )
+
+        procs = []
+        try:
+            for _ in range(4):
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", contender_code, str(ROOT / "scripts"), str(lock_path)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                procs.append(proc)
+
+            for proc in procs:
+                assert proc.stdout is not None
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+
+            for proc in procs:
+                assert proc.stdin is not None
+                proc.stdin.write("go\n")
+                proc.stdin.flush()
+
+            outcomes = []
+            for proc in procs:
+                assert proc.stdout is not None
+                line = proc.stdout.readline().strip()
+                self.assertNotEqual(line, "")
+                outcomes.append(json.loads(line))
+
+            winners = [item for item in outcomes if item["acquired"]]
+            losers = [item for item in outcomes if not item["acquired"]]
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len(losers), 3)
+            self.assertEqual(distiller._lock_pid(lock_path), winners[0]["pid"])
+        finally:
+            for proc in procs:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            for proc in procs:
+                proc.wait(timeout=10)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+        for proc in procs:
+            self.assertEqual(proc.returncode, 0)
+        self.assertFalse(lock_path.exists())
+
+        # Also guard against external lock replacement mid-inspection
+        dead_again = _dead_pid()
+        lock_path.write_text(json.dumps({"pid": dead_again}), encoding="utf-8")
+        live_replacement = json.dumps({"pid": os.getpid(), "started_at": "2026-01-02T00:00:00+00:00"})
+        real_pid_alive = distiller._pid_alive
+
+        def swap_lock_on_dead_check(pid: int) -> bool:
+            if pid == dead_again:
+                lock_path.write_text(live_replacement, encoding="utf-8")
+                return False
+            return real_pid_alive(pid)
+
+        with patch.object(distiller, "_pid_alive", side_effect=swap_lock_on_dead_check):
+            self.assertFalse(distiller.acquire_worker_lock(lock_path))
+        self.assertEqual(lock_path.read_text(encoding="utf-8"), live_replacement)
+        lock_path.unlink()
+
     def test_state_store_tightens_broad_database_permissions_to_0600(self) -> None:
         db_path = self.root / "perm-test" / "state.sqlite3"
         store = StateStore(db_path)
@@ -212,10 +303,18 @@ class V09DistillerAndStoreTests(unittest.TestCase):
             tx.put_document("ns", "k", {"ok": True})
         self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
 
+        # Read-only connections (e.g. read() / failure-audit) must NOT chmod 0644 files
         os.chmod(db_path, 0o644)
         self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o644)
-        with store.read() as tx:
-            assert tx is not None
+        with patch("state_store.os.chmod", wraps=os.chmod) as chmod_spy:
+            with store.read() as tx:
+                assert tx is not None
+                self.assertEqual(tx.get_document("ns", "k"), {"ok": True})
+            chmod_spy.assert_not_called()
+        self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o644)
+
+        # Writable transaction() automatically tightens 0644 / 0666 back to 0600
+        with store.transaction() as tx:
             self.assertEqual(tx.get_document("ns", "k"), {"ok": True})
         self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o600)
 
@@ -243,6 +342,16 @@ class V09DistillerAndStoreTests(unittest.TestCase):
         os.chmod(log_path, 0o644)
 
         distiller.log_line(settings, " tighten distiller log ")
+        self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
+
+        # First rotation of a legacy broad-permission log must leave .1 at 0600 too
+        log_path.write_text("x" * 1200 + "\n", encoding="utf-8")
+        os.chmod(log_path, 0o644)
+        rotated_first = log_path.with_name("distiller.log.1")
+        with patch.dict(os.environ, {"AKB_DISTILLER_LOG_MAX_BYTES": "1024"}):
+            distiller.log_line(settings, "rotate tight")
+        self.assertTrue(rotated_first.exists())
+        self.assertEqual(stat.S_IMODE(rotated_first.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
 
         worker_log = Path(settings["state_dir"]) / "distiller-worker.log"
