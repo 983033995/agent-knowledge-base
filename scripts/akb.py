@@ -605,10 +605,7 @@ VALIDATION_FIXTURE_TYPES = frozenset({"validation", *TEST_FIXTURE_TYPES})
 
 
 def _canonical_memory_type(value: Any) -> str:
-    normalized = str(value or "").strip().casefold()
-    if normalized in TEST_FIXTURE_TYPES:
-        return "test-fixture"
-    return normalized
+    return search_index.normalize_type_token(value)
 
 
 def _note_matches_filters(
@@ -626,19 +623,18 @@ def _note_matches_filters(
     }:
         return False
     raw_types = {
-        _canonical_memory_type(metadata.get(key))
+        norm
         for key in ("memory_type", "type")
-        if metadata.get(key)
+        if (norm := _canonical_memory_type(metadata.get(key)))
     }
-    resolved_type = _canonical_memory_type(metadata.get("memory_type") or metadata.get("type"))
-    canonical_validation_types = {"validation", "test-fixture"}
-    fixture_type = raw_types & canonical_validation_types
+    resolved_type = _canonical_memory_type(metadata.get("memory_type")) or _canonical_memory_type(metadata.get("type"))
+    fixture_type = raw_types & search_index.CANONICAL_FIXTURE_TYPES
     requested_type = _canonical_memory_type(memory_type)
-    if fixture_type and requested_type not in canonical_validation_types:
+    if fixture_type and requested_type not in search_index.CANONICAL_FIXTURE_TYPES:
         return False
-    if not include_sessions and str(metadata.get("type") or "") == "session-evidence":
+    if not include_sessions and _canonical_memory_type(metadata.get("type")) == "session-evidence":
         return False
-    if memory_type.strip() and requested_type != resolved_type and requested_type not in fixture_type:
+    if requested_type and requested_type != resolved_type and requested_type not in fixture_type:
         return False
     note_project = str(metadata.get("project") or "").strip()
     note_project_path = str(metadata.get("project_path") or metadata.get("project_key") or "").strip()
@@ -719,7 +715,7 @@ def _current_distilled_output(
     context_keys = ("project", "project_path", "project_key", "scope")
     if any(str(metadata.get(key) or "") != str(source_metadata.get(key) or "") for key in context_keys):
         return False
-    if _canonical_memory_type(metadata.get("memory_type")) != _canonical_memory_type(source_metadata.get("memory_type")):
+    if not search_index.memory_type_lineage_matches(metadata.get("memory_type"), source_metadata.get("memory_type")):
         return False
     return True
 
@@ -765,11 +761,14 @@ def search_notes(
     if search_cache_enabled():
         try:
             db_path, fts5 = _sync_search_index(vault, entries, path_stats=entries, scoped_directories=dir_filter)
-            with closing(search_index.query_candidates(
+            with closing(search_index.query_candidate_batches(
                 db_path, fts5, parsed_query=parsed_query, directories=dir_filter,
                 prefixes=prefixes, vault=vault, page_size=target_limit, **filters,
-            )) as rows:
-                return _validated_search_results(rows, entries, vault, target_limit, include_inactive)
+            )) as batches:
+                return _validated_search_batches(
+                    batches, entries, vault, target_limit, include_inactive,
+                    has_query=bool(parsed_query["raw"]),
+                )
         except (sqlite3.Error, OSError, ValueError):
             pass
 
@@ -802,47 +801,82 @@ def search_notes(
     return _validated_search_results(candidates, entries, vault, target_limit, include_inactive)
 
 
+def _validate_candidate_item(
+    item: dict[str, Any],
+    visible_paths: dict[Path, os.stat_result],
+    vault: Path,
+    include_inactive: bool,
+    published_state: list[set[str] | None],
+    distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]],
+) -> dict[str, Any] | None:
+    metadata = item["metadata"]
+    relative = item["relative"]
+    path = vault / relative
+    if path not in visible_paths or not _live_visible_note(path, vault):
+        return None
+    if not include_inactive and metadata.get("managed_by") == "akb-sync":
+        from memory_sync import published_notes
+
+        if published_state[0] is None:
+            published_state[0] = published_notes()
+        if relative not in published_state[0]:
+            return None
+    if (
+        not include_inactive
+        and metadata.get("source") == "gemini-distiller"
+        and not _current_distilled_output(path, metadata, distilled_source_snapshots)
+    ):
+        return None
+    return {
+        "path": path,
+        "relative": relative,
+        "metadata": redact_value(metadata),
+        "body": redact_text(item["excerpt"]),
+        "title": redact_text(item["title"]),
+        "score": item["score"],
+        "modified": item["modified"],
+    }
+
+
+def _validated_search_batches(
+    batches: Iterable[Iterable[dict[str, Any]]],
+    visible_paths: dict[Path, os.stat_result],
+    vault: Path,
+    limit: int,
+    include_inactive: bool,
+    *,
+    has_query: bool,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    published_state: list[set[str] | None] = [None]
+    distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]] = {}
+    continued = False
+    for batch_idx, batch in enumerate(batches):
+        if has_query and batch_idx >= 1:
+            continued = True
+        for item in batch:
+            validated = _validate_candidate_item(
+                item, visible_paths, vault, include_inactive,
+                published_state, distilled_source_snapshots,
+            )
+            if validated is None:
+                continue
+            results.append(validated)
+            if not continued and len(results) >= limit:
+                break
+        if len(results) >= limit:
+            break
+    results.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
+    return results[:limit]
+
+
 def _validated_search_results(
     candidates: Iterable[dict[str, Any]], visible_paths: dict[Path, os.stat_result],
     vault: Path, limit: int, include_inactive: bool,
 ) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
-    published_paths: set[str] | None = None
-    distilled_source_snapshots: dict[str, tuple[int, int, dict[str, Any], str, set[Path] | None]] = {}
-    for item in candidates:
-        metadata = item["metadata"]
-        relative = item["relative"]
-        path = vault / relative
-        if path not in visible_paths or not _live_visible_note(path, vault):
-            continue
-        if not include_inactive and metadata.get("managed_by") == "akb-sync":
-            from memory_sync import published_notes
-
-            if published_paths is None:
-                published_paths = published_notes()
-            if relative not in published_paths:
-                continue
-        if (
-            not include_inactive
-            and metadata.get("source") == "gemini-distiller"
-            and not _current_distilled_output(path, metadata, distilled_source_snapshots)
-        ):
-            continue
-        results.append(
-            {
-                "path": path,
-                "relative": relative,
-                "metadata": redact_value(metadata),
-                "body": redact_text(item["excerpt"]),
-                "title": redact_text(item["title"]),
-                "score": item["score"],
-                "modified": item["modified"],
-            }
-        )
-        if len(results) >= limit:
-            break
-    results.sort(key=lambda item: (-item["score"], -item["modified"], item["relative"]))
-    return results
+    return _validated_search_batches(
+        [candidates], visible_paths, vault, limit, include_inactive, has_query=False,
+    )
 
 
 def clean_excerpt(body: str, limit: int = 2600) -> str:

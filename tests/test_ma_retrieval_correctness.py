@@ -106,6 +106,52 @@ class RetrievalCorrectnessTests(unittest.TestCase):
         self.assertEqual([row["path"] for row in infix_rows], [valid_high, valid_low])
         self.assertEqual([row["path"] for row in fts_rows], [row["path"] for row in uncached_rows])
 
+    def test_continuation_merges_full_fetched_batches_before_truncating_to_limit(self) -> None:
+        # First batch (candidate_limit=3) has 2 stale rows + 1 valid 16-point note (knowledge_directory: 8+8=16).
+        # Second batch has 2 valid 18-point notes (patterns_directory: 8+10=18).
+        # limit=2 must validate the full second batch and return [18, 18], not [18, 16].
+        valid_16 = self.note("batch1-score16.md", "rankcontfts xrankcontembed", title="Neutral One")
+        valid_18_a = self.note(
+            "batch2-score18-a.md",
+            "rankcontfts xrankcontembed",
+            directory=akb.patterns_directory(),
+            title="Neutral Two A",
+        )
+        valid_18_b = self.note(
+            "batch2-score18-b.md",
+            "rankcontfts xrankcontembed",
+            directory=akb.patterns_directory(),
+            title="Neutral Two B",
+        )
+        os.utime(valid_16, (200, 200))
+        os.utime(valid_18_a, (100, 100))
+        os.utime(valid_18_b, (90, 90))
+
+        for index in range(2):
+            stale = self.note(
+                f"batch1-stale-{index}.md",
+                "rankcontfts xrankcontembed",
+                title=f"Neutral Stale {index}",
+                source="gemini-distiller",
+                source_session="00-Inbox/_agent-sessions/missing-source.md",
+                source_input_hash="deadbeef",
+            )
+            os.utime(stale, (300 + index, 300 + index))
+
+        with patch.dict(os.environ, {"AKB_SEARCH_CANDIDATE_LIMIT": "3", "AKB_SEARCH_CACHE": "1"}):
+            fts_rows = akb.search_notes("rankcontfts", limit=2)
+            infix_rows = akb.search_notes("rankcontembed", limit=2)
+        with patch.dict(os.environ, {"AKB_SEARCH_CACHE": "0"}):
+            uncached_fts = akb.search_notes("rankcontfts", limit=2)
+            uncached_infix = akb.search_notes("rankcontembed", limit=2)
+
+        self.assertEqual([row["score"] for row in fts_rows], [18, 18])
+        self.assertEqual([row["path"] for row in fts_rows], [valid_18_a, valid_18_b])
+        self.assertEqual([row["score"] for row in infix_rows], [18, 18])
+        self.assertEqual([row["path"] for row in infix_rows], [valid_18_a, valid_18_b])
+        self.assertEqual([row["path"] for row in fts_rows], [row["path"] for row in uncached_fts])
+        self.assertEqual([row["path"] for row in infix_rows], [row["path"] for row in uncached_infix])
+
     def test_candidate_starvation_default_2000_limit_with_2001_stale_notes(self) -> None:
         area = self.vault / akb.knowledge_directory()
         area.mkdir(parents=True, exist_ok=True)
@@ -243,19 +289,124 @@ class RetrievalCorrectnessTests(unittest.TestCase):
         self.assertEqual(audit_after["effective"]["generated_default_visible"], 0)
         self.assertEqual(audit_after["effective"]["generated_default_excluded"], 1)
 
+    def test_legacy_single_sided_memory_type_compatibility(self) -> None:
+        source_body = "历史来源会话：旧版提炼器未复制 memory_type"
+        body_hash = hashlib.sha256(source_body.strip().encode("utf-8")).hexdigest()
+        base_source_meta = {
+            "title": "历史会话",
+            "type": "session-evidence",
+            "status": "distilled",
+            "project": "akb-legacy",
+            "project_path": "/workspace/akb-legacy",
+            "project_key": "/workspace/akb-legacy",
+            "scope": "project",
+            "memory_type": "project",
+            "distilled_input_hash": body_hash,
+        }
+        ctx_hash = distiller.input_context_hash(base_source_meta)
+
+        # Output has no memory_type (legacy output format before memory_type propagation).
+        output = self.note(
+            "legacy-output-no-memtype.md",
+            "历史单边兼容词条",
+            source="gemini-distiller",
+            managed_by="akb-distiller",
+            project="akb-legacy",
+            project_path="/workspace/akb-legacy",
+            project_key="/workspace/akb-legacy",
+            scope="project",
+            source_session=f"{akb.session_directory()}/legacy-source.md",
+            source_input_hash=body_hash,
+            source_context_hash=ctx_hash,
+        )
+        output_rel = output.relative_to(akb.vault_path()).as_posix()
+        source = akb.write_note(
+            akb.session_directory(),
+            "legacy-source.md",
+            {**base_source_meta, "distilled_paths": [output_rel]},
+            source_body,
+            overwrite=True,
+        )
+
+        # Source memory_type in {project, reference} with output missing memory_type -> still current & recallable.
+        for non_fixture_type in ("project", "reference"):
+            akb.update_note_metadata(source, {"memory_type": non_fixture_type}, expected_input_hash=body_hash)
+            for cache_flag in ("1", "0"):
+                with self.subTest(source_type=non_fixture_type, cache=cache_flag), patch.dict(
+                    os.environ, {"AKB_SEARCH_CACHE": cache_flag},
+                ):
+                    self.assertEqual(
+                        [row["path"] for row in akb.search_notes("历史单边兼容词条", project="/workspace/akb-legacy")],
+                        [output],
+                    )
+            audit = knowledge_audit.audit_report()
+            self.assertEqual(audit["generated"]["lineage"].get("current"), 1)
+            self.assertEqual(audit["effective"]["generated_default_visible"], 1)
+
+        # Source memory_type in {validation, test_fixture, " TEST_FIXTURE "} with output missing memory_type -> blocked.
+        for fixture_type in ("validation", "test_fixture", " TEST_FIXTURE "):
+            akb.update_note_metadata(source, {"memory_type": fixture_type}, expected_input_hash=body_hash)
+            for cache_flag in ("1", "0"):
+                with self.subTest(source_type=fixture_type, cache=cache_flag), patch.dict(
+                    os.environ, {"AKB_SEARCH_CACHE": cache_flag},
+                ):
+                    self.assertEqual(
+                        akb.search_notes("历史单边兼容词条", project="/workspace/akb-legacy"),
+                        [],
+                    )
+            audit = knowledge_audit.audit_report()
+            self.assertEqual(audit["generated"]["lineage"].get("stale_source_memory_type"), 1)
+            self.assertEqual(audit["effective"]["generated_default_visible"], 0)
+
+        # Output has memory_type="project", source has no memory_type -> treated as consistent.
+        akb.update_note_metadata(source, {"memory_type": None}, expected_input_hash=body_hash)
+        akb.update_note_metadata(output, {"memory_type": "project"})
+        for cache_flag in ("1", "0"):
+            with self.subTest(case="output_only", cache=cache_flag), patch.dict(
+                os.environ, {"AKB_SEARCH_CACHE": cache_flag},
+            ):
+                self.assertEqual(
+                    [row["path"] for row in akb.search_notes("历史单边兼容词条", project="/workspace/akb-legacy")],
+                    [output],
+                )
+        self.assertEqual(knowledge_audit.audit_report()["generated"]["lineage"].get("current"), 1)
+
+        # Both present and normalized different (output=project, source=reference) -> non-current.
+        akb.update_note_metadata(source, {"memory_type": "reference"}, expected_input_hash=body_hash)
+        for cache_flag in ("1", "0"):
+            with self.subTest(case="both_different", cache=cache_flag), patch.dict(
+                os.environ, {"AKB_SEARCH_CACHE": cache_flag},
+            ):
+                self.assertEqual(
+                    akb.search_notes("历史单边兼容词条", project="/workspace/akb-legacy"),
+                    [],
+                )
+        self.assertEqual(
+            knowledge_audit.audit_report()["generated"]["lineage"].get("stale_source_memory_type"), 1,
+        )
+
     def test_test_fixture_underscore_and_hyphen_aliases_are_equivalent(self) -> None:
         note_underscore = self.note("type-underscore.md", "fixturealiasmarker", type="test_fixture")
         note_hyphen = self.note("type-hyphen.md", "fixturealiasmarker", type="test-fixture")
+        note_padded_upper = self.note("type-padded-upper.md", "fixturealiasmarker", type=" TEST_FIXTURE ")
+        note_mixed_case = self.note("type-mixed-case.md", "fixturealiasmarker", type="Test-Fixture")
+        note_quoted = self.note("type-quoted.md", "fixturealiasmarker", type=' "test_fixture" ')
         mem_underscore = self.note(
             "mem-underscore.md", "fixturealiasmarker", type="knowledge", memory_type="test_fixture",
         )
         mem_hyphen = self.note(
             "mem-hyphen.md", "fixturealiasmarker", type="knowledge", memory_type="test-fixture",
         )
-        validation_note = self.note("type-validation.md", "fixturealiasmarker", type="validation")
+        mem_padded = self.note(
+            "mem-padded.md", "fixturealiasmarker", type="knowledge", memory_type=" 'Test_Fixture' ",
+        )
+        validation_note = self.note("type-validation.md", "fixturealiasmarker", type=" Validation ")
         ordinary = self.note("ordinary.md", "fixturealiasmarker", type="knowledge")
 
-        expected_fixtures = {note_underscore, note_hyphen, mem_underscore, mem_hyphen}
+        expected_fixtures = {
+            note_underscore, note_hyphen, note_padded_upper, note_mixed_case, note_quoted,
+            mem_underscore, mem_hyphen, mem_padded,
+        }
 
         for cache_flag in ("1", "0"):
             with self.subTest(cache=cache_flag), patch.dict(os.environ, {"AKB_SEARCH_CACHE": cache_flag}):
@@ -276,13 +427,28 @@ class RetrievalCorrectnessTests(unittest.TestCase):
                     expected_fixtures,
                 )
                 self.assertEqual(
-                    {row["path"] for row in akb.search_notes("fixturealiasmarker", memory_type="TEST_FIXTURE")},
+                    {row["path"] for row in akb.search_notes("fixturealiasmarker", memory_type=" TEST_FIXTURE ")},
                     expected_fixtures,
                 )
                 self.assertEqual(
                     {row["path"] for row in akb.search_notes("fixturealiasmarker", memory_type="validation")},
                     {validation_note},
                 )
+
+        # Verify legacy index schema version (user_version=2 with unnormalized note_type) auto-rebuilds.
+        import sqlite3
+        from contextlib import closing
+
+        db_path = search_index.search_index_db_path(Path(self.temp.name) / "index.json")
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("UPDATE notes SET note_type = ' TEST_FIXTURE ' WHERE relative LIKE '%type-padded-upper.md'")
+            conn.execute("PRAGMA user_version=2")
+            conn.commit()
+        akb._SEARCH_INDEX_MEM = None
+        akb._SEARCH_INDEX_MEM_KEY = None
+        self.assertEqual([row["path"] for row in akb.search_notes("fixturealiasmarker")], [ordinary])
+        with closing(sqlite3.connect(db_path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], search_index.INDEX_SCHEMA_VERSION)
 
         parser = akb.build_parser()
         self.assertEqual(
@@ -295,7 +461,7 @@ class RetrievalCorrectnessTests(unittest.TestCase):
         )
 
         audit = knowledge_audit.audit_report()
-        self.assertEqual(audit["effective"]["validation_or_fixture_notes"], 5)
+        self.assertEqual(audit["effective"]["validation_or_fixture_notes"], 9)
         self.assertEqual(audit["effective"]["eligible_for_default_retrieval"], 1)
 
 
