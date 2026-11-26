@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -69,6 +70,42 @@ class SecurityContractTests(unittest.TestCase):
         self.assertIn("before", cleaned)
         self.assertIn("after", cleaned)
 
+    def test_token_shaped_connection_password_is_replaced_whole(self) -> None:
+        passwords = (
+            f"{GITHUB_PAT}_still-secret",
+            f"{JWT}.tail-secret",
+            f"{SLACK}_tail",
+        )
+        for password in passwords:
+            raw = f"postgres://svc:{password}@db.internal:5432/app"
+            with self.subTest(password=password[:12]):
+                prefix, _, rest = raw.partition("://")
+                _, _, suffix = rest.partition("@")
+                cleaned = akb.redact_text(raw)
+                self.assertEqual(cleaned, f"{prefix}://svc:[REDACTED]@{suffix}")
+                self.assertNotIn(password, cleaned)
+                self.assertNotIn("still-secret", cleaned)
+                self.assertNotIn("tail", cleaned)
+
+    def test_ordinary_urls_do_not_treat_port_or_query_as_password(self) -> None:
+        samples = (
+            "https://example.com:443?email=dev@example.org",
+            "https://example.com:8080/path?x=a@b",
+            "https://example.com:443#dev@example.org",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(akb.redact_text(sample), sample)
+
+    def test_dotted_text_redaction_stays_under_budget(self) -> None:
+        text = ("a.b.c." * 3334)[:20000]
+        self.assertEqual(len(text), 20000)
+        started = time.perf_counter()
+        cleaned = akb.redact_text(text)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(cleaned, text)
+        self.assertLess(elapsed, 0.2)
+
     def test_plain_text_url_and_email_stay_unchanged(self) -> None:
         samples = (
             "普通笔记：数据库迁移已在本地验证。",
@@ -112,8 +149,13 @@ class SecurityContractTests(unittest.TestCase):
     def test_memory_read_and_sync_reject_integers_outside_schema(self) -> None:
         with self.assertRaisesRegex(ValueError, "max_chars"):
             mcp_server.call_tool("memory_read", {"path": "note.md", "max_chars": 10})
-        with self.assertRaisesRegex(ValueError, r"limit 必须介于 0 和"):
+        limit_schema = next(tool for tool in mcp_server.TOOLS if tool["name"] == "memory_sync")
+        limit_schema = limit_schema["inputSchema"]["properties"]["limit"]
+        self.assertEqual(limit_schema["maximum"], 100000)
+        with self.assertRaisesRegex(ValueError, r"limit 必须介于 0 和 100000 之间"):
             mcp_server.call_tool("memory_sync", {"limit": -1})
+        with self.assertRaisesRegex(ValueError, r"limit 必须介于 0 和 100000 之间"):
+            mcp_server.call_tool("memory_sync", {"limit": 100001})
         with self.assertRaisesRegex(ValueError, "limit 必须是整数"):
             mcp_server.call_tool("memory_sync", {"limit": "nope"})
 

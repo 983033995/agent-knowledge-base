@@ -258,6 +258,58 @@ def short_hash(value: str, length: int = 10) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:length]
 
 
+_SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+_AUTHORITY_DELIMS = frozenset("/?#")
+
+
+def _redact_connection_passwords(value: str) -> str:
+    """Replace only the password in ``scheme://user:password@host``.
+
+    Authority ends at the first ``/``, ``?``, ``#`` or whitespace, so a port,
+    path or query that merely contains ``@`` is left untouched. User characters
+    exclude ``:/?#@`` and whitespace; the password excludes ``/?#@`` and
+    whitespace and may contain ``:``. The scan is anchored on ``://`` and
+    advances past each marker, so dotted prose stays linear.
+    """
+    if "://" not in value:
+        return value
+    parts: list[str] = []
+    cursor = 0
+    length = len(value)
+    while cursor < length:
+        marker = value.find("://", cursor)
+        if marker < 0:
+            parts.append(value[cursor:])
+            break
+        scheme_start = marker
+        while scheme_start > cursor and value[scheme_start - 1] in _SCHEME_CHARS:
+            scheme_start -= 1
+        anchor = scheme_start
+        while anchor < marker and not (value[anchor].isascii() and value[anchor].isalpha()):
+            anchor += 1
+        info_start = marker + 3
+        info_end = info_start
+        while info_end < length and not value[info_end].isspace() and value[info_end] not in _AUTHORITY_DELIMS:
+            info_end += 1
+        userinfo = value[info_start:info_end]
+        at = userinfo.find("@")
+        colon = userinfo.find(":")
+        if anchor < marker and 0 <= colon < at:
+            user = userinfo[:colon]
+            password = userinfo[colon + 1:at]
+            if user and password:
+                parts.append(value[cursor:anchor])
+                parts.append(value[anchor:info_start])
+                parts.append(user)
+                parts.append(":[REDACTED]@")
+                parts.append(userinfo[at + 1:])
+                cursor = info_end
+                continue
+        parts.append(value[cursor:info_start])
+        cursor = info_start
+    return "".join(parts)
+
+
 def redact_text(value: str) -> str:
     """Remove common credential-shaped strings before writing local notes."""
     patterns = (
@@ -287,16 +339,14 @@ def redact_text(value: str) -> str:
             0,
         ),
         (r"\bxox[abprs]-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK_TOKEN]", 0),
-        (
-            r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]+:)(?!\[REDACTED)([^\s/@]+)(@)",
-            r"\1[REDACTED]\3",
-            0,
-        ),
     )
     quoted_secret = re.compile(
         r'''(?i)(["'](?:password|passwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|secret|authorization|cookie|token)["']\s*:\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
     )
-    redacted = quoted_secret.sub(lambda match: match[1] + '"[REDACTED]"', value)
+    # Connection passwords first, so a PAT/JWT/Slack-shaped password is removed
+    # whole instead of leaving a tail after a generic token rule.
+    redacted = _redact_connection_passwords(value)
+    redacted = quoted_secret.sub(lambda match: match[1] + '"[REDACTED]"', redacted)
     for pattern, replacement, flags in patterns:
         redacted = re.sub(pattern, replacement, redacted, flags=flags)
     return redacted

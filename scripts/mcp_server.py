@@ -176,7 +176,7 @@ TOOLS = [
                 "source": {"type": "string", "enum": ["all", "qoder", "codex", "workbuddy", "deepseek", "cursor", "antigravity"], "default": "all"},
                 "kind": {"type": "string", "enum": ["memory", "session", "all"], "default": "memory"},
                 "apply": {"type": "boolean", "default": False},
-                "limit": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0},
             },
         },
     },
