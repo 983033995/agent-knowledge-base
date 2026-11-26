@@ -654,7 +654,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         finally:
             self.restore_env(old)
 
-    def test_auth_token_falls_back_to_cliproxy_config(self) -> None:
+    def test_auth_token_falls_back_to_cliproxy_config_without_auth_command(self) -> None:
         config_path = Path(self.temp_dir.name) / "cliproxy.yaml"
         config_path.write_text("api-keys:\n  - sk-from-config-file\n", encoding="utf-8")
         old = self.set_distiller_env(
@@ -664,7 +664,7 @@ class KnowledgeBaseTests(unittest.TestCase):
             CLIPROXY_CONFIG=str(config_path),
         )
         try:
-            token = distiller.auth_token({"auth_command": "/bin/false"})
+            token = distiller.auth_token({})
             self.assertEqual(token, "sk-from-config-file")
         finally:
             self.restore_env(old)
