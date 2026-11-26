@@ -1,5 +1,46 @@
 # 验证记录
 
+## 0.9.0 验证记录
+
+日期：2026-11-26（Asia/Shanghai）。基线：`0.9.0`（`main` 合入后）。本记录只陈述实际执行过的验证，严格区分隔离全量测试、合成适配器契约、离线检索基准与真实宿主/生产落地实测。
+
+### 0.9.0 隔离全量与合成适配器契约
+
+| 检查 | 结果 |
+|---|---|
+| 系统 Python 3.9.6 全量隔离测试（`scripts/run_tests.py`） | `429` 项通过（`skipped=1`） |
+| Python 3.15.0 全量隔离测试（`-W error::ResourceWarning`） | `429` 项全通过、零告警 |
+| 六端合成适配器契约（`scripts/validate_lifecycle.py`） | `status="passed"`，`cloud_requests=0`，6 端合成适配器契约全通过 |
+
+### 0.9.0 离线检索基准（`scripts/retrieval_benchmark.py`）
+
+| 指标 | 结果 |
+|---|---|
+| 语料与查询规模 | `query_count=127`，`corpus_note_count=30` |
+| 核心检索指标 | `top1_accuracy=0.8505`，`recall_at_3=0.9065`，`mrr_at_3=0.8754` |
+| 无答案拒答率 | `no_answer_empty_rate=1.0` |
+| 特殊隔离项（`special_cases`） | `scope`、`inactive`、`fixture`、`fixture-opt-in`、`expired_valid_to`、`candidate_continuation` 全为 `1.0` |
+| 能力门禁与失败列表 | `capability_gates` 4 项全为 `true`，`failures=[]` |
+
+离线基准基于合成语料评测检索回归与过滤契约，其分数不代表生产召回质量。
+
+### 0.9.0 真实宿主与生产落地实测
+
+1. **真实打包与 `.venv` 安装**：`python -m build --no-isolation` 构建 `agent_knowledge_base_local-0.9.0-py3-none-any.whl`（`154K`）与 `agent_knowledge_base_local-0.9.0.tar.gz`（`239K`），`check_distribution.py` 校验 `2` 份真实产物零违规通过；`.venv` 从 `0.7.0` 升级至 `0.9.0`，并在隔离临时目录实测 `akb status` 退出码 `0`。
+2. **真实 Vault 置顶与 `user_version=4` 升级**：为工作区总览概览笔记添加 `context_role: user-overview`；`akb.py search "" --limit 1` 用时 `2.628s` 覆盖 `10,708` 条真实笔记，SQLite 索引升级至 `PRAGMA user_version == 4`。
+3. **真实客户端 Hook 启动延迟**（`lifecycle_hook.py <source> start` 实际命令各 10 次）：`codex` 在 `admin-refactor` P50 `257.86ms` / P95 `423.86ms`；`cursor` 在 `bk-group` P50 `284.28ms` / P95 `317.8ms` / Max `345.74ms`；`codex` 在本仓 P50 `359.7ms` / P95 `529.78ms`；`antigravity` 空查询含全局回退 P50 `762.9ms` / P95 `894.56ms`（远低于 `10,000ms` 超时）；空工作区触发 `user-overview` 自动补位（`1,150` 字符）。单项目热命中 P50 均 `< 400ms`，外置卷空查询跨全局/兜底回退约 `760-865ms`。
+4. **真实 MCP Server 13 工具与看门狗**：stdio `initialize` 返回 `version="0.9.0"`，`tools/list` 共 `13` 工具（含 `memory_feedback`）；只读 `memory_health` 检查 `10,708` 笔记（`5,019` 长期、`0` 缺失 frontmatter），只读 `memory_knowledge_audit` 用时 `22.71s` 发现 `15` 个跨来源合并候选组（`expired_by_valid_to=0`）；隔离临时库实测 `memory_feedback`（score `16 -> 19 (+3) -> 11 (-5, feedback_warning) -> 16 (clear)`）；`SIGKILL` 父进程看门狗测试 `111.5ms` 自动退出；平稳终止 `7` 个旧 `mcp_server.py` 进程供宿主刷新拉起 `0.9.0`。
+5. **单次隔离网关提炼 Canary**（独立临时库 + `max_attempts=1` 单次请求，固定配置型号 `gpt-6-luna`）：`worker_rc=0`、`queue_after=0`、`failed_after=0`、产出 `3` 篇（`knowledge`/`pattern`/`decision`）、零空维护模板、`state.sqlite3` 与 `distiller.log` 权限均为 `0o600`、`worker.lock` 正常释放。
+6. **真实 6 源 `akb sync` 只读预演**：耗时 `4.921s`，`applied=false`、`cloud_requests=0`、`read_files=438`、`imported=1219`、`new_notes=1218`、`active_notes=429`、`deduplicated=1`、`conflict_candidates=18`、`errors=[]`。
+
+### 0.9.0 验证边界说明
+
+- 六端合成适配器契约不替代各原生宿主客户端在日常新会话中的长期交互观察。
+- 单次隔离网关提炼 Canary 仅验证当前网关连通、结构化输出与权限锁释放，不代表历史失败账本已批量重放或清空；`akb sync` 仅执行只读预演（`applied=false`），未对真实 Vault 批量写入。
+- 至少 7 天连续运行稳定观察与至少 20 个真实任务的反馈标注仍作为后续运行期验收项保留。
+
+---
+
 ## 0.8.0 验证记录
 
 日期：2026-11-23（Asia/Shanghai）。本记录只陈述实际执行过的验证。已完成 Codex 与 Cursor 跨厂商只读审计、隔离 worktree 并行加固、异构互审放行及主工作区全量复验。
