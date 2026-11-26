@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -101,6 +102,19 @@ class StateStore:
     def __init__(self, path: Path):
         self.db_path = Path(path).expanduser().absolute()
 
+    @staticmethod
+    def _ensure_private_permissions(path: Path) -> None:
+        try:
+            if path.is_symlink():
+                return
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if (stat.S_IMODE(st.st_mode) & 0o077) != 0 and st.st_uid == os.getuid():
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
     def _connect(self, writable: bool) -> sqlite3.Connection | None:
         if self.db_path.is_symlink():
             raise ValueError("SQLite 状态数据库不可为软链接")
@@ -114,6 +128,7 @@ class StateStore:
                 pass
             else:
                 os.close(descriptor)
+        self._ensure_private_permissions(self.db_path)
         mode = "rw" if writable else "ro"
         connection = sqlite3.connect(self.db_path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=10)
         try:

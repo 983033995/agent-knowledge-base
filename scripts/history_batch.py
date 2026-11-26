@@ -294,6 +294,20 @@ def state_paths() -> tuple[Path, Path, Path]:
     return state, state / "manifest.json", state / "batch.lock"
 
 
+def _batch_lock_active(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    if not distiller.stale_lock_reclaim_enabled():
+        return True
+    existing_pid = distiller._lock_pid(lock_path)
+    if existing_pid is not None:
+        return distiller._pid_alive(existing_pid)
+    try:
+        return time.time() - lock_path.stat().st_mtime <= 60
+    except OSError:
+        return False
+
+
 def make_manifest(batch_id: str, include_archived: bool, project_filter: str) -> dict[str, Any]:
     return {
         "batch_id": batch_id,
@@ -369,18 +383,14 @@ def enqueue_chunk(
 def run_batch(include_archived: bool, project_filter: str, batch_id: str) -> int:
     state_dir, manifest_path, lock_path = state_paths()
     state_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        descriptor = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(descriptor)
-    except FileExistsError:
+    if not distiller.acquire_worker_lock(lock_path):
         print("history batch is already running", file=sys.stderr)
         return 2
 
-    old_autostart = os.environ.get("AKB_DISTILLER_AUTOSTART")
-    old_state_dir = os.environ.get("AKB_DISTILLER_STATE_DIR")
-    os.environ["AKB_DISTILLER_AUTOSTART"] = "0"
-    os.environ["AKB_DISTILLER_STATE_DIR"] = str(state_dir)
+    env_snapshot = dict(os.environ)
     try:
+        os.environ["AKB_DISTILLER_AUTOSTART"] = "0"
+        os.environ["AKB_DISTILLER_STATE_DIR"] = str(state_dir)
         migrate_manifest()
         manifest = load_manifest()
         if manifest.get("legacy_scope_unverified"):
@@ -480,24 +490,19 @@ def run_batch(include_archived: bool, project_filter: str, batch_id: str) -> int
         )
         return 0
     finally:
-        if old_autostart is None:
-            os.environ.pop("AKB_DISTILLER_AUTOSTART", None)
-        else:
-            os.environ["AKB_DISTILLER_AUTOSTART"] = old_autostart
-        if old_state_dir is None:
-            os.environ.pop("AKB_DISTILLER_STATE_DIR", None)
-        else:
-            os.environ["AKB_DISTILLER_STATE_DIR"] = old_state_dir
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+        for key in list(os.environ.keys()):
+            if key not in env_snapshot:
+                os.environ.pop(key, None)
+        for key, value in env_snapshot.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+        distiller._release_worker_lock(lock_path)
 
 
 def start_batch(include_archived: bool, project_filter: str) -> int:
     state_dir, manifest_path, lock_path = state_paths()
     state_dir.mkdir(parents=True, exist_ok=True)
-    if lock_path.exists():
+    if _batch_lock_active(lock_path):
         print(json.dumps({"started": False, "reason": "already_running"}, ensure_ascii=False))
         return 0
     migrate_manifest()
@@ -563,7 +568,7 @@ def batch_status() -> int:
         else:
             status = {kind: len(list((state_dir / kind).glob("*.json"))) for kind in ("queue", "failed")}
     result = {
-        "running": lock_path.exists(),
+        "running": _batch_lock_active(lock_path),
         "batch_id": manifest.get("batch_id"),
         "phase": manifest.get("phase"),
         "legacy_scope_unverified": bool(manifest.get("legacy_scope_unverified")),
