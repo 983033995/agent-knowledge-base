@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-PACKAGE_VERSION = "0.8.0"
+PACKAGE_VERSION = "0.9.0"
 SOURCES = ("codex", "qoder", "cursor", "workbuddy", "deepseek", "antigravity")
 TEST_FIXTURE_TYPES = ("test-fixture", "test_fixture")
 VALIDATION_FIXTURE_TYPES = ("validation", *TEST_FIXTURE_TYPES)

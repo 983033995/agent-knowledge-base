@@ -4,7 +4,7 @@
 Markdown 是知识正文的唯一事实源；SQLite 保存队列、版本、来源映射、增量游标与 FTS5 检索索引。
 生命周期 Hook 自动召回/采集，MCP 提供按需读取与显式沉淀。
 
-当前版本：0.8.0。支持 macOS、Linux 和 Python >=3.9；使用 fcntl，尚不支持原生 Windows。
+当前版本：0.9.0。支持 macOS、Linux 和 Python >=3.9；使用 fcntl，尚不支持原生 Windows。
 运行时只使用 Python 标准库；DeepSeek 插件契约测试需要 Node。
 仓库为私有，当前没有授予开源许可。
 
@@ -60,6 +60,7 @@ config.json、distiller.json、vault/、.akb-vault/、.distiller/ 和私人验�
 akb status
 akb search "发布恢复" --project /absolute/path/to/project
 akb context --project /absolute/path/to/project --query "作用域版本"
+akb feedback "10-技术笔记/示例笔记.md" --vote helpful --reason "当前仓库实测有效"
 akb health
 akb runtime-status
 akb failure-audit
@@ -67,12 +68,15 @@ akb knowledge-audit
 akb distill-retry --dry-run --error-contains "HTTP 400" --limit 3
 ```
 
-项目绝对路径可区分同名仓库。默认检索排除非活动版本、会话证据和 validation/test-fixture；
-测试材料只在显式指定 --memory-type validation 或 test-fixture 时进入检索，include_inactive 不能绕过。
-context_role: project-overview 或 project_overview: true 可标记稳定项目概览。
+项目绝对路径可区分同名仓库。默认检索排除非活动版本、`valid_to` 已过期笔记、会话证据和 validation/test-fixture；
+过期笔记可在显式指定 `--include-inactive`（或 `include_inactive=true`）时回溯，而测试材料只在显式指定 `--memory-type validation` 或 `test-fixture` 时进入检索，include_inactive 不能绕过。
+frontmatter `valid_to` 支持 `YYYY-MM-DD`（按当日结束前仍有效，严格晚于该日期过期）或 ISO-8601 时间戳。
+`context_role: project-overview` 或 `project_overview: true` 可标记稳定项目概览；普通 `scope: user` 在空查询下严格排除，但标记 `context_role: user-overview` 或 `pinned: true` 的活跃未过期用户概览可在项目命中不足上限时最多补位 1 条（摘要不超过 900 字符，且不挤占已有项目命中）。
 
-启动上下文只做一次检索，最多三篇、约 2800 字符，读取不调用云模型。
+启动上下文只做一次检索，最多三篇、约 2800 字符，并对非空 `source_session` 去重（同一来源会话最多保留最高分 1 篇），读取不调用云模型。
+Hook 标准输入限制为 1 MiB；`SessionStart` 默认启用 `AKB_HOOK_FAST_RECALL=1`，若索引缺失或版本待升级则立即短路返回空上下文并在后台异步预热，绝不回退全库 Markdown 扫描阻塞会话。
 同次检索可复用来源快照，但会检查文件变化；不会跨请求缓存版本有效性。
+`akb feedback <note_ref> --vote helpful|outdated|irrelevant|clear [--reason ...] [--source ...] [--json]` 将质量反馈原子持久化到状态库：`helpful` 适度提权（`+3`），模型提炼笔记标为 `outdated`/`irrelevant` 时默认检索自动隐藏，手工笔记标为 `outdated`/`irrelevant` 时降权（`-5`）并附加告警标识，不直接改写笔记正文。
 
 ## 生命周期与 MCP
 
@@ -87,13 +91,13 @@ context_role: project-overview 或 project_overview: true 可标记稳定项目�
 WorkBuddy 的宿主启动事件若缺 cwd，适配命令应从 CODEBUDDY_PROJECT_DIR 补齐；不要猜测项目。
 已有会话不一定重新加载配置，需新会话验收。
 
-MCP 提供 12 个工具：
+MCP 提供 13 个工具（stdio 服务内置基于 `select` 的父进程孤儿看门狗，宿主异常退出时自动退出）：
 
 | 类别 | 工具 |
 |---|---|
 | 读取 | memory_context、memory_search、memory_read、memory_neighbors |
 | 诊断 | memory_health、memory_status、memory_sources、memory_sync_status、memory_failure_audit、memory_knowledge_audit |
-| 写入 | memory_capture；memory_sync 默认预览，apply=true 才写 |
+| 写入 | memory_capture、memory_feedback；memory_sync 默认预览，apply=true 才写 |
 
 ## 异步提炼与可信度
 
@@ -123,7 +127,7 @@ keep=false 只有在结构合法时才会完成为无长期价值。
 来源文件存在不证明客户端已连接；never_synced 不证明 Hook 没有采集；queue=0 时 worker 不运行正常。
 
 failure-audit 按当前输入、旧版本、旧格式、缺失、不可读等情况聚合。
-knowledge-audit 汇总配置搜索范围的来源、有效版本、空模板和标题碰撞；标题相同的 knowledge/pattern 配对不是删除依据。
+knowledge-audit 汇总配置搜索范围的来源、有效版本、空模板、标题碰撞、`expired_by_valid_to`（已过有效期笔记）与 `consolidation_candidates`（跨来源同主题只读合并候选分组，最多前 25 组）；标题相同的 knowledge/pattern 配对不是删除依据。
 这些命令不写状态、笔记或缓存，不发送会话给模型。
 
 state-migrate 先备份再幂等导入旧 JSON，保留旧文件，不启动 worker；遇到活跃/未知锁状态会停止。
@@ -145,11 +149,11 @@ python3 scripts/check_distribution.py
 ```
 
 测试运行器强制临时 Vault、状态、缓存和模型配置，关闭后台自动启动。
-离线检索基准使用 120 条人工合成查询、15 篇笔记及独立留出标记，包含中文/英文 symbol 混合、无答案、同名项目、旧版本和夹具隔离。
+离线检索基准使用人工合成查询、多篇笔记及独立留出标记，覆盖中文/英文 symbol 混合、无答案、同名项目、旧版本、夹具隔离、候选续扫（`candidate_continuation`）与 `valid_to` 过期过滤（`expired_valid_to`）。
 成绩只作为回归基线，不能代表生产相关率或用户收益。
 validate_lifecycle 证明六来源（含 Antigravity）的子进程适配器契约，明确不等同于各端原生客户端验收。
 
-CI 在干净 Ubuntu 上运行 Python 3.9/3.14、Node 22、上述隔离验证和 wheel 构建/安装，不使用生产密钥。
+CI 在干净 Ubuntu 与 macOS 环境运行 Python 3.9 与高版本矩阵、Node 22、上述隔离验证及 wheel 构建/分发契约检查（强制 `pyproject.toml`、`__init__.py`、`scripts/akb_schema.py` 三处版本真源一致并拦截运行态与私有文件），不使用生产密钥。
 没有 npm/PyPI 发布或公开部署流程。
 
 [发展计划](docs/ROADMAP.md) · [版本记录](CHANGELOG.md) · [验证记录](docs/VALIDATION.md)。
