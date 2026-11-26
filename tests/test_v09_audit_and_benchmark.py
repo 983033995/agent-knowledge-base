@@ -573,6 +573,50 @@ class RedactionAndExpiredCandidateTests(unittest.TestCase):
             self.assertEqual(expired["count"], 1)
             self.assertTrue(expired["sample"][0]["path"].startswith("path:"))
 
+    def test_any_embedded_path_with_spaces_redacts_the_whole_field(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory) / "vault"
+            generic = "copied from /mnt/Example Vault/source-g.md"
+            escaped = "copied from /srv/My" + "\\" + " Dir/a.md"
+            status_text = "active from /mnt/Example Vault/status-h.md"
+            for index, source in enumerate((generic, escaped, "sessions/plain.md")):
+                write_note(
+                    vault,
+                    f"10-技术笔记/generic-{index}.md",
+                    {
+                        "type": "knowledge",
+                        "status": "active",
+                        "title": "GenericSpacedPath9182",
+                        "project": "generic-spaced-project",
+                        "source_session": source,
+                    },
+                    f"body-{index}",
+                )
+            write_note(
+                vault,
+                "10-技术笔记/status-path.md",
+                {
+                    "type": "knowledge",
+                    "status": status_text,
+                    "title": "StatusPath9182",
+                },
+                "status",
+            )
+            result = audit_vault(vault)
+            encoded = json.dumps(result, ensure_ascii=False)
+            groups = result["consolidation_candidates"]["cross_source_groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(len(groups[0]["sources"]), 3)
+            self.assertTrue(any(item.startswith("session:path:") for item in groups[0]["sources"]))
+            self.assertTrue(any(key.startswith("path:") for key in result["note_statuses"]))
+            self.assertNotIn("Example", encoded)
+            self.assertNotIn("Vault", encoded)
+            self.assertNotIn("source-g.md", encoded)
+            self.assertNotIn("status-h.md", encoded)
+            self.assertNotIn("My Dir", encoded)
+            self.assertNotIn("/mnt/", encoded)
+            self.assertNotIn("/srv/", encoded)
+
     def test_local_midnight_expires_the_previous_calendar_day(self) -> None:
         local = dt.datetime(2026, 11, 26, 0, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         with tempfile.TemporaryDirectory() as directory:
