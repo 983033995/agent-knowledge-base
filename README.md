@@ -20,7 +20,7 @@ python3 -m venv .venv
 
 安装生成 akb、akb-mcp、akb-hook 三个入口。把所在虚拟环境的 bin 加入客户端可见 PATH，或在客户端配置中使用这些入口的绝对路径。
 
-安装版默认使用 ~/.local/share/agent-knowledge-base，默认不跟随活动 Obsidian，也不启用模型提炼。只读 status 不创建缺失目录。
+安装版默认使用 ~/.local/share/agent-knowledge-base，默认不跟随活动 Obsidian。没有用户 distiller.json 时，安装入口使用 distiller.example.json（enabled=false），因此默认不启用模型提炼。源码脚本的缺省不同，见下文。只读 status 不创建缺失目录。
 AKB_HOME 可设置独立安装目录；AKB_CONFIG 和 AKB_DISTILLER_CONFIG 可指定用户配置。
 安装入口将相对 vault_path/state_dir 按对应配置文件目录解析；源码脚本保留原有按项目根解析的兼容行为。
 显式 AKB_VAULT 优先于配置正文位置。
@@ -98,7 +98,7 @@ MCP 提供 12 个工具：
 ## 异步提炼与可信度
 
 本项目保留既有固定模型机制，当前固定模型为 gpt-6-luna，通过配置的 OpenAI-compatible /v1/chat/completions 调用。
-示例配置默认 enabled=false；启用前明确允许外发的会话范围。
+安装入口在缺少用户 distiller.json 时加载 distiller.example.json（enabled=false），默认不启用模型提炼；启用前明确允许外发的会话范围。源码方式直接执行 scripts 下的入口时，配置缺省指向仓库根 distiller.json；文件缺失或没有 enabled 键时，load_settings 把提炼视为启用。环境变量 AKB_DISTILLER_ENABLED 可覆盖该缺省值。
 默认本机端点为 http://127.0.0.1:8317/v1/chat/completions。
 鉴权来源依次是 AKB_DISTILLER_API_KEY/CLIPROXY_API_KEY、本机 CLIProxyAPI 配置或显式 auth_command；
 凭据不写入知识正文。正文在本地不等于提炼完全离线。
