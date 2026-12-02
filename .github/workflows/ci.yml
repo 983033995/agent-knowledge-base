@@ -11,12 +11,17 @@ permissions:
 jobs:
   test:
     name: Python ${{ matrix.python }} / Ubuntu
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.14"]
+        include:
+          # Python 3.9 is not available on the Ubuntu 26.04 runner.
+          - python: "3.9"
+            os: ubuntu-24.04
+          - python: "3.14"
+            os: ubuntu-latest
     env:
       AKB_DISTILLER_AUTOSTART: "0"
       PYTHONDONTWRITEBYTECODE: "1"
