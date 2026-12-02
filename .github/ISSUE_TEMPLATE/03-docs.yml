@@ -1,0 +1,29 @@
+name: 文档反馈 / Documentation
+description: 报告不准确、过时或缺失的文档。
+title: "[Docs] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开 Issue。请勿提交真实账号、凭据、私人截图或本机完整路径。
+  - type: input
+    id: location
+    attributes:
+      label: 文档位置
+      description: 填写公开页面链接，或仓库内的相对路径和章节名称。
+    validations:
+      required: true
+  - type: textarea
+    id: correction
+    attributes:
+      label: 哪一部分需要修改？
+      description: 说明哪里不清楚、过时或不正确；如果知道正确写法，可以一起附上。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已检查文本和附件，只提交了可公开的信息。
+          required: true

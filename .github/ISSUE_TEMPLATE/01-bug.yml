@@ -1,0 +1,55 @@
+name: 问题反馈 / Bug report
+description: 报告可复现的行为、回归或兼容性问题。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开 Issue。请先搜索已有 Issue，只提供可以公开的最小复现。
+        请勿上传原始会话、个人 Vault、数据库、完整日志、凭据、真实本机绝对路径或内部资源链接。安全或隐私问题不要在公开区披露，请先通过私下渠道联系维护者。
+  - type: input
+    id: version
+    attributes:
+      label: AKB 版本或提交
+      placeholder: "例如：0.9.0 或短提交 ID"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 写明操作系统、Python 版本，以及受影响的客户端或入口，不需要用户名或安装目录。
+      placeholder: "例如：macOS、Python 3.12、Codex SessionStart"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 最小复现步骤
+      description: 优先使用临时测试目录、合成内容和脱敏后的命令。
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实际行为和预期行为
+      placeholder: |
+        实际：
+        预期：
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 可公开的诊断信息（可选）
+      description: 只摘录必要的信息；可用 <HOME>、<VAULT> 和 [REDACTED] 替换敏感内容。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已检查文本和附件，未包含凭据、原始私密内容或真实本机路径。
+          required: true
